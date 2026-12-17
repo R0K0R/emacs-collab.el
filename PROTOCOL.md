@@ -117,7 +117,7 @@ protocol error:
 | `edit {path, seq, seen, op}` | A local edit (section 4). |
 | `ack {path, seen}` | Acknowledges the bridge's edits up to `seen` (section 4). |
 | `cursor {path, pos, mark?}` | Emacs's point (and mark, if the region is active), sent debounced. |
-| `file {op:"create"\|"rename"\|"delete"\|"change", path, to?, text?, b64?}` | Change the file tree, or upload file content (section 6.1). |
+| `file {op:"create"\|"rename"\|"delete"\|"change"\|"restore", path, to?, text?, b64?, base?}` | Change the file tree, upload file content, or ask for the service's copy of a file (section 6.1). |
 | `chat {text}` | A chat message, when the bridge has the `chat` capability. |
 | `close {}` | Leave the project; the bridge should then exit. |
 
@@ -132,7 +132,7 @@ protocol error:
 | `ack {path, seen}` | Acknowledges Emacs's edits up to `seen` (section 4). |
 | `peer {id, name, color, path?, pos?, mark?}` | Another participant appeared, or moved. |
 | `peer_left {id}` | That participant left. |
-| `file_event {op:"create"\|"rename"\|"delete"\|"change", path, to?}` | The tree changed on the service. For unattached files the bridge has already updated the mirror. |
+| `file_event {op:"create"\|"rename"\|"delete"\|"change", path, to?, sha1?, merged?, held?}` | The tree changed on the service. For unattached files the bridge has already updated the mirror, unless `held` (section 6.1). |
 | `chat {from, from_id?, text, ts}` | A chat message. `from` is the sender's display name (a string), `ts` Unix seconds. |
 | `status {state:"connecting"\|"connected"\|"offline"\|"resyncing", detail?}` | Connection state, for the mode line. |
 | `preview {url}` | A URL showing the rendered project, when the bridge has the `preview` capability. |
@@ -175,10 +175,84 @@ also need `upload`.
 - Emacs has already written the file in the mirror, and the bridge does **not**
   rewrite it for these messages. Files that change on the service are still
   written by the bridge for unattached paths, with `file_event {op:"change"}`.
-- The sync never deletes: a deletion in the mirror is not sent. Emacs asks for
-  `file delete` and `file rename` only from explicit commands, and expects the
-  bridge to move or remove the mirror file itself, as for any other `file`
-  message, before it sends `file_event`.
+#### Base, merge and conflicts
+
+Emacs keeps, for each unattached file, the **base**: the SHA-1 (lower-case
+hex) of the content both sides last agreed on. It is what the service had
+after the last `file_event` with a `sha1` for that path (the mirror's content
+at `ready` for files not yet mentioned). SHA-1 is taken of the bytes the
+service stores: for text, the UTF-8 of the text with `\n` line ends; for
+`b64`, the decoded bytes. Changes and deletions carry the base, so the bridge
+can tell whether the service changed the file since:
+
+- `{"t":"file","op":"change","path":P,"text":S,"base":H}` (or `b64`), and
+  `{"t":"file","op":"delete","path":P,"base":H}`. `create` may carry `base`
+  too; absent means the file is new, and a `change` without `base` replaces
+  the service's content (last writer wins). A `base` the bridge does not know
+  is treated as absent.
+- Every `file_event` of op `create` or `change` carries `sha1`, the hex SHA-1
+  of the file as the service now has it. Emacs sets its base to it exactly.
+- **Text change, service changed since the base:** the bridge merges by OT: it
+  rebases the difference between the base text and S over the service's
+  changes since the base. The merge is the new service content. The answer is
+  `file_event {op:"change", path, sha1, merged}`. `merged:true` means the mirror
+  file now holds the merge, which differs from S (the bridge wrote it,
+  atomically); otherwise (`merged` false or absent) the mirror is as Emacs left
+  it. On `merged`, Emacs sets the base to `sha1` and reverts an unattached,
+  unmodified buffer visiting the file; a modified buffer is kept, and its next
+  save sends its text again.
+- **Binary change (`b64`, or a file that is not text), service changed since
+  the base:** `error {code:"conflict", path}`; nothing is stored. Emacs renames
+  its file to `NAME.conflict.EXT` (`NAME.conflict` without an extension;
+  `NAME.conflict-2.EXT` if that exists), tells the user, and never syncs
+  `*.conflict.*` or `*.conflict`. The bridge, seeing P gone from the mirror,
+  writes the service's version back and sends `file_event {op:"create", path,
+  sha1}`.
+- **Delete with a stale base:** `error {code:"conflict", path}`, the file is not
+  deleted; the bridge writes the service's file back into the mirror if it is
+  missing and sends `file_event {op:"create", path, sha1}`. Emacs says "kept P:
+  changed on the service since".
+- **`held`:** a `file_event` of op `change` or `delete` with `held:true` means
+  the bridge did **not** write or delete the mirror file because it differs
+  from the bridge's copy of the previous service content (an unsent local
+  edit). For `change`, `sha1` is the new service content; Emacs sends its text
+  as a `change` with its (old) base, which merges. For `delete` (the service
+  deleted a file Emacs changed), Emacs re-creates the file on the service with
+  `create` without `base` and tells the user. The bridge must not report
+  `held` for a file with a pending `file change` that it has not yet processed.
+- **`restore`:** `{"t":"file","op":"restore","path":P}` asks for the service's
+  current copy of P. The bridge writes it into the mirror (it was deleted
+  locally and kept on the service) and sends `file_event {op:"create", path,
+  sha1}`, or an `error` for P (for example `file_failed`) if it cannot. Emacs
+  treats an error, or no answer within a few seconds, as "this bridge cannot
+  restore".
+
+#### Deletions
+
+Emacs sends `file delete` for a file removed from the mirror only when
+all of these hold, and after asking the user once for the whole batch:
+
+- the service has the file (it came from the service, or was synced to it);
+- Emacs saw the file on disk at an earlier scan while connected, so a file that
+  is absent at the first scan after `ready` (never downloaded, or deleted while
+  Emacs was away) is never deleted;
+- the path is not ignored, not an attached buffer, and not a path the bridge
+  failed to write.
+
+It carries `base`. The bridge removes the mirror file if it is still there (it
+usually is not) and answers `file_event {op:"delete"}`. If the user declines,
+the file stays deleted locally and is not asked about again until it reappears;
+`emacs-collab-restore-file` brings it back with `file restore`.
+Renames and deletions Emacs does by command (`emacs-collab-rename-file`,
+`emacs-collab-delete-file`) are sent at once, with the same fields.
+
+#### Which files are synced
+
+Dotfiles and dot-directories, `.git`, Emacs lock/backup/auto-save files and
+conflict copies are never synced. Symbolic links are followed: the target's
+content is what is sent, and Emacs never writes through a link. Workspaces add
+their own rules (a LaTeX workspace ignores what latexmk built, see its `.fls`
+file).
 
 ## 7. Errors and reconnection
 
@@ -202,9 +276,16 @@ only when started with `--test`:
 - `x-test-remote {path, op}` (Emacs → bridge): make `op` arrive as if from the
   service, based on the bridge's current text of `path`.
   - If `path` is attached, the bridge forwards it to Emacs as an ordinary `remote`.
-  - Otherwise it updates the mirror file and sends `file_event {op:"change"}`.
+  - Otherwise it updates the mirror file and sends `file_event {op:"change", sha1}`.
 - `x-test-text {path}` (Emacs → bridge), answered by `x-test-text {path, text}`:
   the bridge's current text of `path`.
+- `x-test-remote-file {path, text?, b64?, op?}` (Emacs → bridge): a change (or,
+  with `op:"delete"`, a deletion) of the **unattached** file `path` on the
+  service; `text` or `b64` is the new content. The bridge keeps a history of
+  contents by SHA-1, for merging. If the mirror file still has what the service
+  had, the bridge writes it (or removes it) and sends `file_event` with `sha1`;
+  otherwise the mirror file has unsent local edits, the bridge leaves it alone
+  and sends the `file_event` with `held:true`.
 - `x-test-pending {path}` (Emacs → bridge), answered by
   `x-test-pending {path, count}`: how many of the bridge's sent edits for `path`
   are still in its `pending` list (0 for an unattached path).

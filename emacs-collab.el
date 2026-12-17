@@ -93,6 +93,12 @@ enabled by hand.")
   (sync-pending (make-hash-table :test 'equal)) ; path -> (SIG . TIME) sent, unanswered
   (sync-failed (make-hash-table :test 'equal))  ; path -> SHA1 that failed or was skipped
   (sync-wait (make-hash-table :test 'equal))    ; paths whose buffer to attach once known
+  (sync-base (make-hash-table :test 'equal))    ; path -> SHA1 both sides last agreed on
+  (sync-seen (make-hash-table :test 'equal))    ; paths seen on disk while connected
+  (sync-gone (make-hash-table :test 'equal))    ; deletion candidates, not asked about yet
+  (sync-kept (make-hash-table :test 'equal))    ; deleted locally, kept on the service
+  (sync-restoring (make-hash-table :test 'equal)) ; path -> time of a `restore' request
+  sync-ignore sync-ask-timer sync-asking
   sync-dirty sync-timer sync-debounce)
 
 (cl-defstruct (emacs-collab-doc (:constructor emacs-collab--make-doc)
@@ -303,8 +309,11 @@ non-nil, as `open.credentials'.  Return the connection."
              (alist-get 'message msg)
              (if (eq (alist-get 'fatal msg) t) " (fatal)" ""))
     (emacs-collab--log "error %s %s %s" code path (alist-get 'message msg))
-    (when (and path (equal code "file_failed"))
-      (emacs-collab--sync-failed conn path))
+    (when path
+      (cond ((equal code "conflict") (emacs-collab--sync-conflict conn path))
+            ((gethash path (emacs-collab-conn-sync-restoring conn))
+             (emacs-collab--sync-restore-failed conn path))
+            ((equal code "file_failed") (emacs-collab--sync-failed conn path))))
     (when (and path (member code '("desync" "resync")))
       (when-let* ((d (gethash path (emacs-collab-conn-docs conn))))
         (if (equal code "desync")
@@ -708,14 +717,21 @@ No edit can then be made that the `doc' reset would have to discard."
 (defun emacs-collab--handle-file-event (conn msg)
   (let* ((op (alist-get 'op msg))
          (path (alist-get 'path msg))
-         (own (emacs-collab--sync-note-event conn msg))
+         (res (emacs-collab--sync-note-event conn msg))
          (file (and (stringp path) (emacs-collab-conn-root conn)
                     (expand-file-name path (emacs-collab-conn-root conn))))
          (buf (and file (find-buffer-visiting file))))
-    (when (and buf (not own) (member op '("create" "change"))
-               (not (buffer-local-value 'emacs-collab-mode buf))
-               (not (buffer-modified-p buf)))
-      (with-current-buffer buf (revert-buffer t t t)))
+    (when (and buf (memq res '(nil merged)) (member op '("create" "change"))
+               (not (buffer-local-value 'emacs-collab-mode buf)))
+      (if (not (buffer-modified-p buf))
+          (with-current-buffer buf (revert-buffer t t t))
+        (when (eq res 'merged)
+          (message "emacs-collab: %s was merged with the service but this buffer has unsaved edits; saving it sends them again"
+                   path))))
+    (when (and (eq res 'held) (stringp path))
+      (if (equal op "delete")
+          (emacs-collab--sync-recreate conn path)
+        (emacs-collab--sync-scan conn (list path) t)))
     (when (and buf (equal op "rename"))
       (message "emacs-collab: %s was renamed to %s on the service" path (alist-get 'to msg)))
     (emacs-collab--sync-attach-waiting conn)))
@@ -758,10 +774,12 @@ a `file_event' once the service has it."
                                    (and text (list :text text))
                                    (and b64 (list :b64 b64)))))
 
-(defun emacs-collab-file-change (conn path &optional text b64)
+(defun emacs-collab-file-change (conn path &optional text b64 base)
   "Send the new content of the unattached file PATH to the bridge of CONN.
-Give TEXT, or B64 (base64 of the bytes, needs `upload')."
+Give TEXT, or B64 (base64 of the bytes, needs `upload').  BASE is the hex
+SHA-1 of the content the change was made against, if known."
   (emacs-collab--send conn (append (list :t "file" :op "change" :path path)
+                                   (and base (list :base base))
                                    (and text (list :text text))
                                    (and b64 (list :b64 b64)))))
 
@@ -769,22 +787,47 @@ Give TEXT, or B64 (base64 of the bytes, needs `upload')."
   "Ask the bridge of CONN to rename PATH to TO (both project-relative)."
   (emacs-collab--send conn (list :t "file" :op "rename" :path path :to to)))
 
-(defun emacs-collab-file-delete (conn path)
-  "Ask the bridge of CONN to delete PATH (project-relative)."
-  (emacs-collab--send conn (list :t "file" :op "delete" :path path)))
+(defun emacs-collab-file-delete (conn path &optional base)
+  "Ask the bridge of CONN to delete PATH (project-relative).
+BASE is the hex SHA-1 of the content this side last agreed on; with it the
+bridge refuses (`conflict') if the service changed the file since.  The
+default is the base the sync keeps."
+  (let ((base (or base (let ((b (gethash path (emacs-collab-conn-sync-base conn))))
+                         (and (stringp b) b)))))
+    (emacs-collab--send conn (append (list :t "file" :op "delete" :path path)
+                                     (and base (list :base base))))))
 
 ;;; Mirror sync
 ;;
-;; Files that appear or change in the mirror outside an attached buffer
-;; (a new image, a file saved from a new buffer, a script's output) are
-;; uploaded to the service through `file' create/change messages.
-;; Deletions are never propagated automatically; see
-;; `emacs-collab-rename-file' and `emacs-collab-delete-file'.
+;; Files that appear, change or vanish in the mirror outside an attached
+;; buffer (a new image, a file saved from a new buffer, a script's output)
+;; are sent to the service through `file' messages.  Each side keeps, per
+;; path, the BASE: the SHA-1 of the content both last agreed on.  Changes and
+;; deletions carry it, so the bridge can merge (text) or refuse (binary,
+;; deletion) instead of overwriting the service's newer version.  See
+;; PROTOCOL.md section 6.1.
+;;
+;; A deletion in the mirror is sent only after the user confirmed it, and
+;; only for a file that was seen on disk while connected; see
+;; `emacs-collab--sync-find-gone'.
 
 (defcustom emacs-collab-sync t
   "Non-nil: upload new and changed unattached files of the mirror.
 Only for bridges with the `files' capability (binary files also need `upload')."
   :type 'boolean)
+
+(defcustom emacs-collab-sync-delete t
+  "Non-nil: offer to delete on the service what was deleted in the mirror.
+Files are never deleted without asking."
+  :type 'boolean)
+
+(defcustom emacs-collab-sync-delete-idle 1
+  "Seconds of idle time before the deletion question is asked."
+  :type 'number)
+
+(defcustom emacs-collab-sync-restore-timeout 5
+  "Seconds to wait for a bridge to answer `file restore' before giving up."
+  :type 'number)
 
 (defcustom emacs-collab-sync-interval 3
   "Seconds between scans of the mirror for new or changed files."
@@ -799,11 +842,17 @@ Only for bridges with the `files' capability (binary files also need `upload')."
   :type 'integer)
 
 (defvar emacs-collab-sync-ignore-regexp nil
-  "Project-relative paths the mirror sync never uploads (a regexp, or nil).
-Workspaces set this while a session is open (Overleaf: its build
-output).  Dotfiles and dot-directories, `.git', Emacs lock, backup and
-auto-save files are always ignored.  A directory is matched with a
-trailing slash.  May also be a function called as (CONN PATH).")
+  "Project-relative paths the mirror sync never touches (a regexp, or nil).
+An extra override for every connection; the workspace layers set the
+per-connection `emacs-collab-conn-sync-ignore' function instead.
+Dotfiles and dot-directories, `.git', Emacs lock, backup and auto-save
+files and conflict copies (`NAME.conflict.EXT') are always ignored.  A
+directory is matched with a trailing slash.  May also be a function called
+as (CONN PATH).")
+
+(defconst emacs-collab--sync-conflict-regexp
+  "\\.conflict\\(?:-[0-9]+\\)?\\(?:\\.[^/]*\\)?\\'"
+  "Paths of the copies the sync sets aside after a conflict.")
 
 (defconst emacs-collab--sync-pending-timeout 120
   "Seconds after which an unanswered upload is forgotten (and may be re-sent).")
@@ -819,17 +868,29 @@ trailing slash.  May also be a function called as (CONN PATH).")
                                (and (> (length c) 1) (string-prefix-p "#" c)
                                     (string-suffix-p "#" c))))
                (split-string path "/" t))
-      (let ((ig emacs-collab-sync-ignore-regexp)
-            (p (if dir (concat path "/") path)))
-        (cond ((stringp ig) (string-match-p ig p))
-              ((functionp ig) (funcall ig conn p))))))
+      (string-match-p emacs-collab--sync-conflict-regexp path)
+      (let ((p (if dir (concat path "/") path))
+            (fn (emacs-collab-conn-sync-ignore conn))
+            (ig emacs-collab-sync-ignore-regexp))
+        (or (and (functionp fn)
+                 (condition-case err (funcall fn conn p)
+                   (error (emacs-collab--log "sync ignore function: %S" err) nil)))
+            (cond ((stringp ig) (string-match-p ig p))
+                  ((functionp ig) (funcall ig conn p)))))))
+
+(defun emacs-collab--sync-attrs (file)
+  "`file-attributes' of the regular file FILE, following symlinks, or nil."
+  (let* ((a (file-attributes file))
+         (ty (and a (file-attribute-type a))))
+    (when (stringp ty)
+      (setq a (file-attributes (file-truename file))
+            ty (and a (file-attribute-type a))))
+    (and a (null ty) a)))
 
 (defun emacs-collab--sync-stat (file)
-  "(SIZE MTIME) of the regular file FILE, or nil."
-  (when-let* ((a (file-attributes file)))
-    (and (null (file-attribute-type a))
-         (list (file-attribute-size a)
-               (float-time (file-attribute-modification-time a))))))
+  "(SIZE MTIME) of the regular file FILE (or what a symlink points to), or nil."
+  (when-let* ((a (emacs-collab--sync-attrs file)))
+    (list (file-attribute-size a) (float-time (file-attribute-modification-time a)))))
 
 (defun emacs-collab--sync-read (file)
   (with-temp-buffer
@@ -842,9 +903,27 @@ trailing slash.  May also be a function called as (CONN PATH).")
   (when-let* ((st (emacs-collab--sync-stat file)))
     (append st (list (secure-hash 'sha1 (emacs-collab--sync-read file))))))
 
+(defun emacs-collab--sync-bytes-text (bytes)
+  "BYTES decoded as text if they are valid UTF-8 without NUL, else nil."
+  (and (not (string-search "\0" bytes))
+       (let ((s (decode-coding-string bytes 'utf-8-unix t)))
+         (and (not (memq 'eight-bit (find-charset-string s)))
+              (string-replace "\r\n" "\n" s)))))
+
+(defun emacs-collab--sync-text-of (bytes)
+  "The text that is sent for BYTES, or nil if they go as base64."
+  (and (<= (length bytes) emacs-collab-sync-max-text)
+       (emacs-collab--sync-bytes-text bytes)))
+
+(defun emacs-collab--sync-content-sha (bytes)
+  "SHA-1 of what the service gets for BYTES: the sent text, else the bytes."
+  (let ((text (emacs-collab--sync-text-of bytes)))
+    (secure-hash 'sha1 (if text (encode-coding-string text 'utf-8-unix) bytes))))
+
 (defun emacs-collab--sync-list (conn &optional only)
   "List of (PATH . (SIZE MTIME)) of the syncable files of CONN's mirror.
-With ONLY, a list of paths, look just at those."
+Symlinks are followed (their target's content counts).  With ONLY, a list
+of paths, look just at those."
   (let ((root (emacs-collab-conn-root conn)) out)
     (if only
         (dolist (rel only)
@@ -852,50 +931,65 @@ With ONLY, a list of paths, look just at those."
                          (emacs-collab--sync-stat (expand-file-name rel root)))))
             (when st (push (cons rel st) out))))
       (cl-labels
-          ((walk (dir rel)
+          ((walk (dir rel chain)
              (dolist (e (ignore-errors (directory-files-and-attributes dir nil nil t)))
                (let* ((name (car e)) (type (file-attribute-type (cdr e)))
-                      (r (concat rel name)))
-                 (unless (or (member name '("." ".."))
-                             (emacs-collab--sync-ignored-p conn r (eq type t)))
-                   (cond ((eq type t) (walk (concat dir name "/") (concat r "/")))
-                         ((null type)
-                          (push (cons r (list (file-attribute-size (cdr e))
-                                              (float-time (file-attribute-modification-time
-                                                           (cdr e)))))
-                                out))))))))
-        (walk root "")))
+                      (r (concat rel name)) (full (concat dir name)) (attrs (cdr e)))
+                 (unless (member name '("." ".."))
+                   (when (stringp type)   ; a symlink: look at its target
+                     (setq attrs (file-attributes (file-truename full))
+                           type (and attrs (file-attribute-type attrs))))
+                   (when attrs
+                     (cond
+                      ((eq type t)
+                       (let ((true (file-name-as-directory (file-truename full))))
+                         (unless (or (emacs-collab--sync-ignored-p conn r t)
+                                     (member true chain))
+                           (walk (concat full "/") (concat r "/") (cons true chain)))))
+                      ((and (null type) (not (emacs-collab--sync-ignored-p conn r)))
+                       (push (cons r (list (file-attribute-size attrs)
+                                           (float-time (file-attribute-modification-time
+                                                        attrs))))
+                             out)))))))))
+        (walk root "" (list (file-name-as-directory (file-truename root))))))
     out))
 
 (defun emacs-collab--sync-start (conn)
   "Set up the sync state of CONN from its mirror and start the scan timer."
   (emacs-collab--sync-stop conn)
-  (clrhash (emacs-collab-conn-sync-table conn))
-  (clrhash (emacs-collab-conn-sync-known conn))
-  (clrhash (emacs-collab-conn-sync-pending conn))
-  (clrhash (emacs-collab-conn-sync-failed conn))
+  (dolist (h (list (emacs-collab-conn-sync-table conn) (emacs-collab-conn-sync-known conn)
+                   (emacs-collab-conn-sync-pending conn) (emacs-collab-conn-sync-failed conn)
+                   (emacs-collab-conn-sync-base conn) (emacs-collab-conn-sync-seen conn)
+                   (emacs-collab-conn-sync-gone conn) (emacs-collab-conn-sync-kept conn)
+                   (emacs-collab-conn-sync-restoring conn)))
+    (clrhash h))
   (when (emacs-collab--sync-active-p conn)
     (dolist (f (alist-get 'files (emacs-collab-conn-project conn)))
-      (puthash f t (emacs-collab-conn-sync-known conn)))
+      (puthash f t (emacs-collab-conn-sync-known conn))
+      (puthash f nil (emacs-collab-conn-sync-base conn)))
+    ;; What is on disk now is what both sides agree on, and counts as seen:
+    ;; a file absent now (never downloaded, or deleted while we were away) is
+    ;; never a deletion candidate.
     (pcase-dolist (`(,rel . ,st) (emacs-collab--sync-list conn))
-      (puthash rel t (emacs-collab-conn-sync-known conn))
-      (puthash rel (append st (list (secure-hash
-                                     'sha1 (emacs-collab--sync-read
-                                            (expand-file-name
-                                             rel (emacs-collab-conn-root conn))))))
-               (emacs-collab-conn-sync-table conn)))
+      (let ((bytes (emacs-collab--sync-read
+                    (expand-file-name rel (emacs-collab-conn-root conn)))))
+        (puthash rel t (emacs-collab-conn-sync-known conn))
+        (puthash rel (append st (list (secure-hash 'sha1 bytes)))
+                 (emacs-collab-conn-sync-table conn))
+        (puthash rel (emacs-collab--sync-content-sha bytes) (emacs-collab-conn-sync-base conn))
+        (puthash rel t (emacs-collab-conn-sync-seen conn))))
     (setf (emacs-collab-conn-sync-timer conn)
           (run-with-timer emacs-collab-sync-interval emacs-collab-sync-interval
                           #'emacs-collab--sync-tick conn))
     (add-hook 'after-save-hook #'emacs-collab--sync-after-save)))
 
 (defun emacs-collab--sync-stop (conn)
-  (dolist (slot '(sync-timer sync-debounce))
-    (let ((tm (if (eq slot 'sync-timer) (emacs-collab-conn-sync-timer conn)
-                (emacs-collab-conn-sync-debounce conn))))
-      (when (timerp tm) (cancel-timer tm))))
+  (dolist (tm (list (emacs-collab-conn-sync-timer conn) (emacs-collab-conn-sync-debounce conn)
+                    (emacs-collab-conn-sync-ask-timer conn)))
+    (when (timerp tm) (cancel-timer tm)))
   (setf (emacs-collab-conn-sync-timer conn) nil
         (emacs-collab-conn-sync-debounce conn) nil
+        (emacs-collab-conn-sync-ask-timer conn) nil
         (emacs-collab-conn-sync-dirty conn) nil)
   (unless (cl-some (lambda (c) (and (not (eq c conn)) (emacs-collab-conn-sync-timer c)))
                    emacs-collab--connections)
@@ -910,29 +1004,38 @@ With ONLY, a list of paths, look just at those."
     (condition-case err (emacs-collab--sync-scan conn)
       (error (emacs-collab--log "sync scan failed: %S" err)))))
 
-(defun emacs-collab--sync-scan (conn &optional only)
-  "Upload what is new or changed in CONN's mirror (just the paths ONLY, if given)."
+(defun emacs-collab--sync-scan (conn &optional only force)
+  "Send what is new or changed in CONN's mirror (just the paths ONLY, if given).
+With FORCE, compare against the base rather than trusting the file's mtime.
+A full scan also looks for files deleted in the mirror."
   (when (emacs-collab--sync-live-p conn)
-    (let ((now (float-time)))
+    (let ((now (float-time)) (listed (make-hash-table :test 'equal)))
       (maphash (lambda (k v)
-                 (when (> (- now (cdr v)) emacs-collab--sync-pending-timeout)
+                 (when (> (- now (nth 1 v)) emacs-collab--sync-pending-timeout)
                    (remhash k (emacs-collab-conn-sync-pending conn))))
-               (emacs-collab-conn-sync-pending conn)))
-    (pcase-dolist (`(,rel . ,st) (emacs-collab--sync-list conn only))
-      (emacs-collab--sync-check conn rel st))
+               (emacs-collab-conn-sync-pending conn))
+      (pcase-dolist (`(,rel . ,st) (emacs-collab--sync-list conn only))
+        (puthash rel t listed)
+        (puthash rel t (emacs-collab-conn-sync-seen conn))
+        (remhash rel (emacs-collab-conn-sync-kept conn))
+        (remhash rel (emacs-collab-conn-sync-gone conn))
+        (emacs-collab--sync-check conn rel st force))
+      (unless only (emacs-collab--sync-find-gone conn listed)))
     (emacs-collab--sync-attach-waiting conn)))
 
-(defun emacs-collab--sync-check (conn rel st)
+(defun emacs-collab--sync-check (conn rel st &optional force)
   "Upload REL (stat ST = (SIZE MTIME)) if it differs from what the service has."
   (let* ((table (emacs-collab-conn-sync-table conn))
          (entry (gethash rel table))
+         (base (gethash rel (emacs-collab-conn-sync-base conn)))
          (size (car st)) (mtime (cadr st)))
     (cond
      ;; Attached buffers are authoritative and sync live; just track them.
      ((gethash rel (emacs-collab-conn-docs conn))
-      (puthash rel (list size mtime nil) table))
+      (puthash rel (list size mtime nil) table)
+      (puthash rel nil (emacs-collab-conn-sync-base conn)))
      ((gethash rel (emacs-collab-conn-sync-pending conn)))
-     ((and entry (equal size (nth 0 entry)) (equal mtime (nth 1 entry))))
+     ((and (not force) entry (equal size (nth 0 entry)) (equal mtime (nth 1 entry))))
      ((> size emacs-collab-sync-max-file)
       (unless (gethash rel (emacs-collab-conn-sync-failed conn))
         (puthash rel 'too-big (emacs-collab-conn-sync-failed conn))
@@ -941,31 +1044,29 @@ With ONLY, a list of paths, look just at those."
       (let* ((bytes (emacs-collab--sync-read
                      (expand-file-name rel (emacs-collab-conn-root conn))))
              (sha (secure-hash 'sha1 bytes))
+             (csha (emacs-collab--sync-content-sha bytes))
              (sig (list size mtime sha)))
         (cond
-         ((and entry (equal sha (nth 2 entry))) (puthash rel sig table))
-         ((equal (gethash rel (emacs-collab-conn-sync-failed conn)) sha))
+         ((and (not force) entry (equal sha (nth 2 entry))) (puthash rel sig table))
+         ;; Back at what the service has.
+         ((and (stringp base) (equal csha base)) (puthash rel sig table))
+         ((and (not force) (equal (gethash rel (emacs-collab-conn-sync-failed conn)) sha)))
          (t (emacs-collab--sync-upload
              conn rel bytes sig
              (if (or entry (gethash rel (emacs-collab-conn-sync-known conn)))
-                 "change" "create")))))))))
+                 "change" "create")
+             csha))))))))
 
-(defun emacs-collab--sync-bytes-text (bytes)
-  "BYTES decoded as text if they are valid UTF-8 without NUL, else nil."
-  (and (not (string-search "\0" bytes))
-       (let ((s (decode-coding-string bytes 'utf-8-unix t)))
-         (and (not (memq 'eight-bit (find-charset-string s)))
-              (string-replace "\r\n" "\n" s)))))
-
-(defun emacs-collab--sync-upload (conn rel bytes sig op)
-  (let ((text (and (<= (length bytes) emacs-collab-sync-max-text)
-                   (emacs-collab--sync-bytes-text bytes))))
+(defun emacs-collab--sync-upload (conn rel bytes sig op csha)
+  (let ((text (emacs-collab--sync-text-of bytes))
+        (base (gethash rel (emacs-collab-conn-sync-base conn))))
     (cond
      ((or text (member "upload" (emacs-collab-conn-capabilities conn)))
-      (puthash rel (cons sig (float-time)) (emacs-collab-conn-sync-pending conn))
+      (puthash rel (list sig (float-time) op csha) (emacs-collab-conn-sync-pending conn))
       (remhash rel (emacs-collab-conn-sync-failed conn))
       (emacs-collab--send
        conn (append (list :t "file" :op op :path rel)
+                    (and (stringp base) (list :base base))
                     (if text (list :text text)
                       (list :b64 (base64-encode-string bytes t))))))
      (t (puthash rel (nth 2 sig) (emacs-collab-conn-sync-failed conn))
@@ -976,48 +1077,135 @@ With ONLY, a list of paths, look just at those."
   "The bridge refused an upload (or other file op) of PATH."
   (when-let* ((p (gethash path (emacs-collab-conn-sync-pending conn))))
     (remhash path (emacs-collab-conn-sync-pending conn))
-    ;; Not retried until the file changes again.
-    (puthash path (nth 2 (car p)) (emacs-collab-conn-sync-failed conn))))
+    (if (equal (nth 2 p) "delete")
+        ;; Not asked about again.
+        (puthash path t (emacs-collab-conn-sync-kept conn))
+      ;; Not retried until the file changes again.
+      (when (car p)
+        (puthash path (nth 2 (car p)) (emacs-collab-conn-sync-failed conn))))))
+
+(defun emacs-collab--sync-conflict-name (file)
+  "FILE's name for a conflict copy: fig.png -> fig.conflict.png."
+  (let* ((n 1) new)
+    (while (progn
+             (setq new (concat (file-name-sans-extension file)
+                               (if (> n 1) (format ".conflict-%d" n) ".conflict")
+                               (if (file-name-extension file)
+                                   (concat "." (file-name-extension file)) "")))
+             (file-exists-p new))
+      (cl-incf n))
+    new))
+
+(defun emacs-collab--sync-conflict (conn path)
+  "The service changed PATH since our base; our change or deletion was refused."
+  (let* ((pending (emacs-collab-conn-sync-pending conn))
+         (p (gethash path pending))
+         (file (expand-file-name path (emacs-collab-conn-root conn))))
+    (remhash path pending)
+    (unless (gethash path (emacs-collab-conn-docs conn))
+      (cond
+       ((equal (nth 2 p) "delete")
+        (message "emacs-collab: kept %s: changed on the service since" path)
+        (remhash path (emacs-collab-conn-sync-seen conn))
+        (remhash path (emacs-collab-conn-sync-table conn)))
+       ((and p (file-regular-p file))
+        ;; Set our copy aside; the bridge then sees the path gone and writes
+        ;; the service's version back.
+        (let ((new (emacs-collab--sync-conflict-name file)))
+          (rename-file file new)
+          (remhash path (emacs-collab-conn-sync-seen conn))
+          (remhash path (emacs-collab-conn-sync-table conn))
+          (message "emacs-collab: %s changed on the service too; your copy is now %s"
+                   path (file-name-nondirectory new))))))))
+
+(defun emacs-collab--sync-sha-of-file (file)
+  (and (file-regular-p file)
+       (emacs-collab--sync-content-sha (emacs-collab--sync-read file))))
 
 (defun emacs-collab--sync-note-event (conn msg)
   "Update the sync state for the `file_event' MSG.
-Return non-nil if it acknowledges one of our uploads."
+Return `own' if it acknowledges one of our uploads, `merged' if the bridge
+also rewrote the mirror file with a merge, `held' if the bridge did not
+write or delete the file because it has unsent local edits, else nil."
   (let ((op (alist-get 'op msg)) (path (alist-get 'path msg))
-        (to (alist-get 'to msg))
+        (to (alist-get 'to msg)) (sha (alist-get 'sha1 msg))
+        (held (eq (alist-get 'held msg) t))
+        (merged (eq (alist-get 'merged msg) t))
         (table (emacs-collab-conn-sync-table conn))
         (known (emacs-collab-conn-sync-known conn))
+        (base (emacs-collab-conn-sync-base conn))
+        (seen (emacs-collab-conn-sync-seen conn))
         (pending (emacs-collab-conn-sync-pending conn)))
+    (unless (stringp sha) (setq sha nil))
     (when (stringp path)
       (pcase op
         ((or "create" "change")
          (puthash path t known)
-         (let ((p (gethash path pending)))
-           (cond
-            (p (remhash path pending)
-               (when (car p) (puthash path (car p) table)))
-            ((and (emacs-collab--sync-active-p conn)
-                  (not (emacs-collab--sync-ignored-p conn path)))
-             (let ((file (expand-file-name path (emacs-collab-conn-root conn))))
-               (if (gethash path (emacs-collab-conn-docs conn))
-                   (when-let* ((st (emacs-collab--sync-stat file)))
-                     (puthash path (append st '(nil)) table))
-                 (when-let* ((sig (ignore-errors (emacs-collab--sync-sig file))))
-                   (puthash path sig table))))))
-           (and p t)))
+         (remhash path (emacs-collab-conn-sync-restoring conn))
+         (if held
+             'held
+           (let* ((p (gethash path pending))
+                  (file (expand-file-name path (emacs-collab-conn-root conn)))
+                  (active (emacs-collab--sync-active-p conn))
+                  (ign (emacs-collab--sync-ignored-p conn path)))
+             (when p (remhash path pending))
+             (when (and active (not ign) (emacs-collab--sync-stat file))
+               (puthash path t seen))
+             (cond
+              ((gethash path (emacs-collab-conn-docs conn))
+               (when-let* ((st (emacs-collab--sync-stat file)))
+                 (puthash path (append st '(nil)) table))
+               (puthash path nil base))
+              ;; Our upload, taken as it was.
+              ((and p (not merged))
+               (when (car p) (puthash path (car p) table))
+               (puthash path (or sha (nth 3 p)) base))
+              ((and active (not ign))
+               (let ((sig (ignore-errors (emacs-collab--sync-sig file))))
+                 (cond
+                  ((null sig)
+                   (when sha (puthash path sha base)))
+                  ((and merged sha
+                        (not (equal sha (emacs-collab--sync-sha-of-file file))))
+                   ;; We edited the file again meanwhile: the next scan sends
+                   ;; that, against the merged base.
+                   (puthash path sha base))
+                  (t (puthash path sig table)
+                     (puthash path (or sha (emacs-collab--sync-sha-of-file file)) base))))))
+             (cond (merged 'merged) (p 'own)))))
         ("rename"
          (when (stringp to)
            (when-let* ((e (gethash path table)))
              (puthash to e table))
-           (remhash path table) (remhash path known)
+           (when (gethash path base :none) (puthash to (gethash path base) base))
+           (when (gethash path seen) (puthash to t seen))
+           (remhash path table) (remhash path known) (remhash path base)
+           (remhash path seen)
            (puthash to t known)
            (emacs-collab--sync-follow-rename conn path to))
          nil)
         ("delete"
-         (remhash path table) (remhash path known) (remhash path pending)
-         (let ((file (expand-file-name path (emacs-collab-conn-root conn))))
-           (when (and (file-exists-p file) (not (file-directory-p file)))
-             (ignore-errors (delete-file file))))
-         nil)))))
+         (if held
+             'held
+           (remhash path table) (remhash path known) (remhash path pending)
+           (remhash path base) (remhash path seen) (remhash path (emacs-collab-conn-sync-gone conn))
+           (remhash path (emacs-collab-conn-sync-kept conn))
+           (let ((file (expand-file-name path (emacs-collab-conn-root conn))))
+             (when (and (file-exists-p file) (not (file-directory-p file)))
+               (ignore-errors (delete-file file))))
+           nil))))))
+
+(defun emacs-collab--sync-recreate (conn path)
+  "The service deleted PATH, which we changed locally: put our version back."
+  (let ((file (expand-file-name path (emacs-collab-conn-root conn))))
+    (remhash path (emacs-collab-conn-sync-known conn))
+    (remhash path (emacs-collab-conn-sync-base conn))
+    (remhash path (emacs-collab-conn-sync-table conn))
+    (remhash path (emacs-collab-conn-sync-pending conn))
+    (when (and (file-regular-p file) (not (gethash path (emacs-collab-conn-docs conn))))
+      (message "emacs-collab: %s was deleted on the service but you changed it here; sending it again"
+               path)
+      (emacs-collab--sync-scan conn (list path) t))))
 
 (defun emacs-collab--sync-follow-rename (conn path to)
   "The service renamed PATH to TO: make the mirror and an unattached buffer follow.
@@ -1034,6 +1222,141 @@ The bridge normally moved the mirror file already; if it did not, we do."
           (let ((mod (buffer-modified-p)))
             (set-visited-file-name new nil t)
             (set-buffer-modified-p mod)))))))
+
+;;;; Deletions
+
+(defun emacs-collab--sync-find-gone (conn listed)
+  "Collect the files that vanished from the mirror (LISTED is what is there).
+A path is a candidate only if the service has it (it is in the base table),
+it was seen on disk while connected (so not when it never arrived or was
+gone before we connected), it is not ignored and not an attached buffer,
+and it is not already being dealt with."
+  (when (and emacs-collab-sync-delete
+             (file-directory-p (emacs-collab-conn-root conn)))
+    (let ((base (emacs-collab-conn-sync-base conn)) (any nil))
+      (maphash
+       (lambda (rel _)
+         (unless (or (gethash rel listed)
+                     (eq (gethash rel base :none) :none)
+                     (gethash rel (emacs-collab-conn-docs conn))
+                     (gethash rel (emacs-collab-conn-sync-pending conn))
+                     (gethash rel (emacs-collab-conn-sync-kept conn))
+                     (gethash rel (emacs-collab-conn-sync-gone conn))
+                     (emacs-collab--sync-ignored-p conn rel))
+           (puthash rel t (emacs-collab-conn-sync-gone conn))
+           (setq any t)))
+       (emacs-collab-conn-sync-seen conn))
+      (when (or any (> (hash-table-count (emacs-collab-conn-sync-gone conn)) 0))
+        (emacs-collab--sync-schedule-ask conn)))))
+
+(defun emacs-collab--sync-schedule-ask (conn)
+  (unless (or (timerp (emacs-collab-conn-sync-ask-timer conn))
+              (emacs-collab-conn-sync-asking conn))
+    (setf (emacs-collab-conn-sync-ask-timer conn)
+          (run-with-idle-timer emacs-collab-sync-delete-idle nil
+                               #'emacs-collab--sync-ask-gone conn))))
+
+(defun emacs-collab--sync-service-name (conn)
+  (or (emacs-collab-conn-bridge conn) "the service"))
+
+(defun emacs-collab--sync-read-answer (conn paths)
+  "Ask whether to delete PATHS on the service; return ?y or ?n."
+  (let ((prompt (format "Delete %d file(s) on %s? (y/n/v=view list) "
+                        (length paths) (emacs-collab--sync-service-name conn)))
+        ans)
+    (while (eq (setq ans (condition-case nil
+                             (read-char-choice prompt '(?y ?n ?v))
+                           (quit ?n)))
+               ?v)
+      (with-current-buffer (get-buffer-create "*emacs-collab deletions*")
+        (let ((inhibit-read-only t))
+          (erase-buffer)
+          (insert (format "Deleted in the mirror, still on %s:\n\n"
+                          (emacs-collab--sync-service-name conn))
+                  (mapconcat #'identity paths "\n") "\n")
+          (goto-char (point-min)))
+        (special-mode)
+        (display-buffer (current-buffer))))
+    ans))
+
+(defun emacs-collab--sync-ask-gone (conn)
+  "Ask once about the batch of deletion candidates of CONN, then act."
+  (setf (emacs-collab-conn-sync-ask-timer conn) nil)
+  (when (and (emacs-collab--sync-live-p conn)
+             (not (emacs-collab-conn-sync-asking conn)))
+    (let ((gone (emacs-collab-conn-sync-gone conn)) paths)
+      ;; Still gone (an editor's save may have replaced the file just now)?
+      (maphash (lambda (rel _)
+                 (if (or (file-exists-p (expand-file-name rel (emacs-collab-conn-root conn)))
+                         (emacs-collab--sync-ignored-p conn rel))
+                     (remhash rel gone)
+                   (push rel paths)))
+               gone)
+      (setq paths (sort paths #'string<))
+      (when paths
+        (setf (emacs-collab-conn-sync-asking conn) t)
+        (unwind-protect
+            (let ((ans (emacs-collab--sync-read-answer conn paths)))
+              (dolist (rel paths) (remhash rel gone))
+              (if (eq ans ?y)
+                  (dolist (rel paths)
+                    (puthash rel (list nil (float-time) "delete" nil)
+                             (emacs-collab-conn-sync-pending conn))
+                    (remhash rel (emacs-collab-conn-sync-table conn))
+                    (remhash rel (emacs-collab-conn-sync-wait conn))
+                    (emacs-collab-file-delete conn rel))
+                (dolist (rel paths)
+                  (puthash rel t (emacs-collab-conn-sync-kept conn))
+                  (remhash rel (emacs-collab-conn-sync-seen conn)))
+                (message "emacs-collab: kept %d file(s) on %s; `M-x emacs-collab-restore-file' brings one back here"
+                         (length paths) (emacs-collab--sync-service-name conn))))
+          (setf (emacs-collab-conn-sync-asking conn) nil)))
+      (when (> (hash-table-count gone) 0)
+        (emacs-collab--sync-schedule-ask conn)))))
+
+;;;; Restoring
+
+(defun emacs-collab--sync-restore-failed (conn path)
+  (when (gethash path (emacs-collab-conn-sync-restoring conn))
+    (remhash path (emacs-collab-conn-sync-restoring conn))
+    (message "emacs-collab: this bridge can't restore %s; reconnect to refetch" path)))
+
+(defun emacs-collab--sync-restore-timeout (conn path)
+  (when (and (memq conn emacs-collab--connections)
+             (gethash path (emacs-collab-conn-sync-restoring conn)))
+    (emacs-collab--sync-restore-failed conn path)))
+
+(defun emacs-collab--sync-restorable (conn)
+  "Paths of CONN that the service has but the mirror lacks."
+  (let (out)
+    (maphash (lambda (rel _)
+               (unless (file-exists-p (expand-file-name rel (emacs-collab-conn-root conn)))
+                 (push rel out)))
+             (emacs-collab-conn-sync-known conn))
+    (sort out #'string<)))
+
+;;;###autoload
+(defun emacs-collab-restore-file (&optional path conn)
+  "Ask the bridge for the service's copy of PATH (project-relative).
+For a file deleted locally and kept on the service.  The bridge writes
+it into the mirror again; a bridge that cannot says so after a few seconds."
+  (interactive)
+  (let* ((conn (or conn (cdr-safe (ignore-errors (emacs-collab--sync-conn-for-file
+                                                  (or buffer-file-name default-directory))))
+                   emacs-collab--conn (car emacs-collab--connections)
+                   (user-error "Not connected")))
+         (conn (if (emacs-collab-conn-p conn) conn (car emacs-collab--connections)))
+         (path (or path
+                   (completing-read "Restore from the service: "
+                                    (emacs-collab--sync-restorable conn) nil nil))))
+    (when (file-exists-p (expand-file-name path (emacs-collab-conn-root conn)))
+      (user-error "%s exists already" path))
+    (remhash path (emacs-collab-conn-sync-kept conn))
+    (puthash path (float-time) (emacs-collab-conn-sync-restoring conn))
+    (emacs-collab--send conn (list :t "file" :op "restore" :path path))
+    (run-with-timer emacs-collab-sync-restore-timeout nil
+                    #'emacs-collab--sync-restore-timeout conn path)
+    (message "emacs-collab: restoring %s from the service" path)))
 
 (defun emacs-collab--sync-attachable-p (conn path)
   "Non-nil if a buffer of PATH may be attached now: the service has the file."
@@ -1131,9 +1454,14 @@ Does not wait for the timer."
         (when (buffer-modified-p) (save-buffer))
         (when emacs-collab-mode (emacs-collab-mode -1)))
       (puthash to t (emacs-collab-conn-sync-wait conn)))
-    (let ((table (emacs-collab-conn-sync-table conn)))
+    (let ((table (emacs-collab-conn-sync-table conn))
+          (base (emacs-collab-conn-sync-base conn)))
       (when-let* ((e (gethash rel table))) (puthash to e table))
-      (remhash rel table))
+      (remhash rel table)
+      (unless (eq (gethash rel base :none) :none)
+        (puthash to (gethash rel base) base)
+        (puthash to t (emacs-collab-conn-sync-seen conn))
+        (remhash rel base) (remhash rel (emacs-collab-conn-sync-seen conn))))
     (emacs-collab--send conn (list :t "file" :op "rename" :path rel :to to))
     (message "emacs-collab: renamed %s to %s" rel to)))
 
@@ -1152,10 +1480,10 @@ Asks first."
         (kill-buffer buf))
       ;; The bridge removes the mirror file (we do on its `file_event').  Until
       ;; then the file must not look new to the scan.
-      (puthash rel (cons nil (float-time)) (emacs-collab-conn-sync-pending conn))
+      (puthash rel (list nil (float-time) "delete" nil) (emacs-collab-conn-sync-pending conn))
       (remhash rel (emacs-collab-conn-sync-table conn))
       (remhash rel (emacs-collab-conn-sync-wait conn))
-      (emacs-collab--send conn (list :t "file" :op "delete" :path rel))
+      (emacs-collab-file-delete conn rel)
       (message "emacs-collab: deleted %s" rel))))
 
 (provide 'emacs-collab)

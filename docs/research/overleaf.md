@@ -9,7 +9,7 @@ have docs of type `history-ot`, which neither client supports.
 
 ## Auth
 - **Session cookie:** `overleaf_session2` on overleaf.com and `overleaf.sid` on
-  self-hosted CE (verified on yulee's CE 6.3.3; older CE used `sharelatex.sid`;
+  self-hosted CE (verified on a self-hosted CE 6.3.3; older CE used `sharelatex.sid`;
   the name is settable via `COOKIE_NAME`).
 - **GCLB (overleaf.com only):** GET `/socket.io/socket.io.js` and merge its
   Set-Cookie. Also merge any Set-Cookie from the handshake.
@@ -22,7 +22,7 @@ have docs of type `history-ot`, which neither client supports.
 ## Transport: socket.io 0.9 (Overleaf's fork), not EIO v4
 - **Handshake:** `GET {origin}/socket.io/1/?projectId=<id>&t=<ms>` with the
   Cookie and Origin headers. The body is `sid:heartbeatTimeout:closeTimeout:transports`
-  (yulee CE answered `…:60:60:websocket,xhr-polling`).
+  (the self-hosted CE answered `…:60:60:websocket,xhr-polling`).
 - **Websocket:** `wss://host/socket.io/1/websocket/<sid>?projectId=<id>&t=…`,
   with the same headers.
 - **Missing `projectId`:** the server emits

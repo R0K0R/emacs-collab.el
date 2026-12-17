@@ -12,10 +12,14 @@
   (when (equal (plist-get msg :t) "file")
     (push msg emacs-collab-sync-test--sent)))
 
+(defvar emacs-collab-sync-test-interval 0.2
+  "Scan interval of `emacs-collab-sync-test--session'.")
+
 (defmacro emacs-collab-sync-test--session (spec &rest body)
   "Like `emacs-collab-test--with-session' with a fast scan and a log of sent files."
   (declare (indent 1))
-  `(let ((emacs-collab-sync-interval 0.2)
+  `(let ((emacs-collab-sync-interval emacs-collab-sync-test-interval)
+         (emacs-collab-sync-delete-idle 1000)
          (emacs-collab-sync-ignore-regexp nil)
          (emacs-collab-sync-test--sent nil))
      (advice-add 'emacs-collab--send :before #'emacs-collab-sync-test--log)
@@ -196,4 +200,5 @@
       (should-not (memq tm timer-list))
       (should-not (memq #'emacs-collab--sync-after-save after-save-hook)))))
 
+(provide 'emacs-collab-sync-test)
 ;;; emacs-collab-sync-test.el ends here

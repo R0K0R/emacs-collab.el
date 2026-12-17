@@ -134,6 +134,28 @@ def from_change(doc_len, pos, del_len, ins):
     return b.ops
 
 
+def diff(a, b):
+    """Op turning text a into text b: one change between the common prefix and suffix."""
+    n = min(len(a), len(b))
+    i = 0
+    while i < n and a[i] == b[i]:
+        i += 1
+    j = 0
+    while j < n - i and a[len(a) - 1 - j] == b[len(b) - 1 - j]:
+        j += 1
+    return from_change(len(a), i, len(a) - i - j, b[i:len(b) - j])
+
+
+def merge3(base, local, remote):
+    """Three-way merge of two texts that both started from base.
+
+    The local change is rebased over the remote one (remote wins at the same
+    position), so the result is remote with the local edit applied.
+    """
+    ro, lo = transform(diff(base, remote), diff(base, local))
+    return apply(remote, lo)
+
+
 def _rest(o, m, it):
     """Consume m units of int component o; return the next current component."""
     r = o - m if o > 0 else o + m

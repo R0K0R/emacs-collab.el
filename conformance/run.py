@@ -10,6 +10,7 @@ Plays the Emacs side of PROTOCOL.md against any bridge started with --test.
 """
 import argparse
 import base64
+import hashlib
 import json
 import os
 import queue
@@ -538,6 +539,182 @@ def upload_create_existing(c, ctx):
           "create of an existing path gave an error: %r" % c.other)
 
 
+def sha1(data):
+    if isinstance(data, str):
+        data = data.encode("utf-8")
+    return hashlib.sha1(data).hexdigest()
+
+
+def needs_test_remote_file(c, ctx):
+    """True (after a note) if x-test-remote-file scenarios are disabled."""
+    if ctx.get("no_remote_file"):
+        print("      (--no-remote-file; skipped)")
+        return True
+    return False
+
+
+@scenario
+def event_sha1(c, ctx):
+    c.start()
+    if "files" not in c.caps:
+        print("      (bridge lacks 'files' capability; skipped)")
+        return
+    data = "sha me \u00e9\n".encode("utf-8")
+    write_mirror(c, "up/s.txt", data)
+    c.send({"t": "file", "op": "create", "path": "up/s.txt", "text": data.decode("utf-8")})
+    m = wait_upload_event(c, "up/s.txt", ("create",))
+    check(m.get("sha1") == sha1(data), "create event sha1 %r, expected %s" % (m.get("sha1"), sha1(data)))
+    check(not m.get("merged") and not m.get("held"), "plain create is neither merged nor held")
+    # a change with the right base is not merged
+    data2 = b"second\n"
+    write_mirror(c, "up/s.txt", data2)
+    c.send({"t": "file", "op": "change", "path": "up/s.txt", "text": "second\n",
+            "base": sha1(data)})
+    m = wait_upload_event(c, "up/s.txt", ("change",))
+    check(m.get("sha1") == sha1(data2) and not m.get("merged"),
+          "change with the current base should be a plain change, got %r" % (m,))
+
+
+@scenario
+def remote_unattached_clean(c, ctx):
+    c.start()
+    if needs_test_remote_file(c, ctx):
+        return
+    orig = read_mirror(c, "a.txt")
+    new = "service says hi\n" + orig.decode("utf-8")
+    c.send({"t": "x-test-remote-file", "path": "a.txt", "text": new})
+    m = wait_upload_event(c, "a.txt", ("change",))
+    check(m.get("sha1") == sha1(new) and not m.get("held"), "bad event %r" % (m,))
+    check(read_mirror(c, "a.txt") == new.encode("utf-8"), "bridge did not write the mirror file")
+
+
+@scenario
+def held_change_then_merge(c, ctx):
+    c.start()
+    if needs_test_remote_file(c, ctx):
+        return
+    orig = read_mirror(c, "a.txt").decode("utf-8")
+    base = sha1(orig)
+    local = orig + "local line\n"
+    remote = "remote line\n" + orig
+    write_mirror(c, "a.txt", local.encode("utf-8"))       # an unsent local edit
+    c.send({"t": "x-test-remote-file", "path": "a.txt", "text": remote})
+    m = wait_upload_event(c, "a.txt", ("change",))
+    check(m.get("held") is True, "a remote change over local edits must be held, got %r" % (m,))
+    check(read_mirror(c, "a.txt") == local.encode("utf-8"), "a held change must not touch the mirror file")
+    # Emacs reacts by sending its text with the base: the bridge merges
+    c.send({"t": "file", "op": "change", "path": "a.txt", "text": local, "base": base})
+    m = wait_upload_event(c, "a.txt", ("change",))
+    merged = "remote line\n" + orig + "local line\n"
+    check(m.get("merged") is True and m.get("sha1") == sha1(merged),
+          "expected the merge (sha1 of %r), got %r" % (merged, m))
+    check(read_mirror(c, "a.txt") == merged.encode("utf-8"), "merged text not in the mirror")
+    check(c.bridge_text("a.txt") == merged, "service text is not the merge")
+    # the merge is now the base: sending it again is a plain change
+    c.send({"t": "file", "op": "change", "path": "a.txt", "text": merged + "x\n",
+            "base": m["sha1"]})
+    m2 = wait_upload_event(c, "a.txt", ("change",))
+    check(not m2.get("merged"), "a change on the new base must not merge")
+
+
+@scenario
+def held_delete_then_recreate(c, ctx):
+    c.start()
+    if needs_test_remote_file(c, ctx):
+        return
+    orig = read_mirror(c, "a.txt").decode("utf-8")
+    write_mirror(c, "a.txt", (orig + "mine\n").encode("utf-8"))
+    c.send({"t": "x-test-remote-file", "path": "a.txt", "op": "delete"})
+    m = c.wait(lambda m: m.get("t") == "file_event" and m.get("path") == "a.txt", "delete event")
+    check(m.get("op") == "delete" and m.get("held") is True, "expected a held delete, got %r" % (m,))
+    check(os.path.exists(os.path.join(c.root, "a.txt")), "a held delete must keep the mirror file")
+    # Emacs puts its version back: create, no base
+    c.send({"t": "file", "op": "create", "path": "a.txt", "text": orig + "mine\n"})
+    m = wait_upload_event(c, "a.txt", ("create",))
+    check(m.get("sha1") == sha1(orig + "mine\n"), "recreate sha1 wrong")
+
+
+@scenario
+def delete_with_base(c, ctx):
+    c.start()
+    if "files" not in c.caps:
+        print("      (bridge lacks 'files' capability; skipped)")
+        return
+    data = b"to delete\n"
+    write_mirror(c, "up/d.txt", data)
+    c.send({"t": "file", "op": "create", "path": "up/d.txt", "text": data.decode("utf-8")})
+    wait_upload_event(c, "up/d.txt", ("create",))
+    os.unlink(os.path.join(c.root, "up", "d.txt"))        # what Emacs does first
+    c.send({"t": "file", "op": "delete", "path": "up/d.txt", "base": sha1(data)})
+    c.wait_t("file_event", op="delete", path="up/d.txt")
+    check(not os.path.exists(os.path.join(c.root, "up", "d.txt")), "deleted file is back")
+    check(not any(x.get("t") == "error" for x in c.other), "delete with the current base failed")
+
+
+@scenario
+def delete_conflict(c, ctx):
+    c.start()
+    if needs_test_remote_file(c, ctx):
+        return
+    orig = read_mirror(c, "a.txt").decode("utf-8")
+    base = sha1(orig)
+    new = orig + "added on the service\n"
+    c.send({"t": "x-test-remote-file", "path": "a.txt", "text": new})
+    wait_upload_event(c, "a.txt", ("change",))
+    os.unlink(os.path.join(c.root, "a.txt"))              # Emacs deleted it, with the old base
+    c.send({"t": "file", "op": "delete", "path": "a.txt", "base": base})
+    e = c.wait_t("error", path="a.txt")
+    check(e.get("code") == "conflict", "expected error conflict, got %r" % (e,))
+    m = wait_upload_event(c, "a.txt", ("create",))
+    check(m.get("sha1") == sha1(new), "the restored file's sha1 is wrong")
+    check(read_mirror(c, "a.txt") == new.encode("utf-8"), "the service's file was not restored")
+
+
+@scenario
+def binary_conflict(c, ctx):
+    c.start()
+    if needs_test_remote_file(c, ctx):
+        return
+    if "upload" not in c.caps:
+        print("      (bridge lacks 'upload' capability; skipped)")
+        return
+    d1, d2, d3 = b"\x89PNG\x00\x01", b"\x89PNG\x00\x02\x02", b"\x89PNG\x00\x03\x03\x03"
+    write_mirror(c, "up/f.png", d1)
+    c.send({"t": "file", "op": "create", "path": "up/f.png", "b64": base64.b64encode(d1).decode()})
+    wait_upload_event(c, "up/f.png", ("create",))
+    c.send({"t": "x-test-remote-file", "path": "up/f.png", "b64": base64.b64encode(d2).decode()})
+    wait_upload_event(c, "up/f.png", ("change",))
+    write_mirror(c, "up/f.png", d3)                       # a local edit on the old base
+    c.send({"t": "file", "op": "change", "path": "up/f.png",
+            "b64": base64.b64encode(d3).decode(), "base": sha1(d1)})
+    e = c.wait_t("error", path="up/f.png")
+    check(e.get("code") == "conflict", "expected error conflict, got %r" % (e,))
+    # Emacs sets its copy aside; the bridge then writes the service's version back
+    os.rename(os.path.join(c.root, "up", "f.png"), os.path.join(c.root, "up", "f.conflict.png"))
+    m = wait_upload_event(c, "up/f.png", ("create",))
+    check(m.get("sha1") == sha1(d2), "restored sha1 wrong")
+    check(read_mirror(c, "up/f.png") == d2, "the service's version was not written back")
+    check(read_mirror(c, "up/f.conflict.png") == d3, "the conflict copy was touched")
+
+
+@scenario
+def restore(c, ctx):
+    c.start()
+    if "files" not in c.caps:
+        print("      (bridge lacks 'files' capability; skipped)")
+        return
+    orig = read_mirror(c, "a.txt")
+    os.unlink(os.path.join(c.root, "a.txt"))             # deleted locally, kept on the service
+    c.send({"t": "file", "op": "restore", "path": "a.txt"})
+    m = c.wait(lambda m: (m.get("t") == "file_event" and m.get("path") == "a.txt")
+               or (m.get("t") == "error" and m.get("path") == "a.txt"), "restore answer")
+    if m.get("t") == "error":
+        print("      (bridge cannot restore: %s; optional)" % m.get("code"))
+        return
+    check(m.get("op") == "create" and m.get("sha1") == sha1(orig), "bad restore event %r" % (m,))
+    check(read_mirror(c, "a.txt") == orig, "restore did not write the service's content")
+
+
 @scenario
 def unknown_ignored(c, ctx):
     c.start()
@@ -605,8 +782,10 @@ def main():
                     help='open params as JSON; "{dir}" expands to a temp copy of conformance/fixture')
     ap.add_argument("--rounds", type=int, default=50)
     ap.add_argument("--only", default=None)
+    ap.add_argument("--no-remote-file", action="store_true",
+                    help="skip the scenarios that need the x-test-remote-file extension")
     args = ap.parse_args()
-    ctx = {"only": args.only, "bridge": args.bridge, "rounds": args.rounds,
+    ctx = {"only": args.only, "no_remote_file": args.no_remote_file, "bridge": args.bridge, "rounds": args.rounds,
            "params": args.params or '{"dir": "{dir}"}',
            "default_params": args.params is None or "{dir}" in args.params}
     failed = 0

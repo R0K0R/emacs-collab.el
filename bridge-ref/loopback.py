@@ -6,6 +6,7 @@ accepts the x-test-* messages of section 8.  Logs go to stderr only.
 """
 import base64
 import binascii
+import hashlib
 import json
 import os
 import re
@@ -22,6 +23,19 @@ SELF = {"id": "loopback-self", "name": "loopback", "color": "#3366cc"}
 TEST = False
 ACK_DELAY = 0.3       # seconds of quiet after an Emacs edit before acking it
 LOCK = threading.RLock()   # guards stdout and all bridge state
+
+
+def sha1(data):
+    return hashlib.sha1(data).hexdigest()
+
+
+def as_text(data):
+    """The text of data (code points, \\n line ends), or None if it is binary."""
+    try:
+        t = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    return None if "\0" in t else t.replace("\r\n", "\n")
 
 
 def log(*a):
@@ -62,6 +76,9 @@ class Bridge:
     def __init__(self):
         self.root = None
         self.docs = {}
+        self.service = {}      # path -> bytes: what the "service" has (unattached files)
+        self.versions = {}     # sha1 -> bytes of every version seen, for merging
+        self.gone = set()      # paths to write back once the mirror file is removed
 
     # ---- filesystem -------------------------------------------------------
     def full(self, path):
@@ -74,6 +91,21 @@ class Bridge:
         with open(self.full(path), "rb") as f:
             data = f.read()
         return data.decode("utf-8").replace("\r\n", "\n")
+
+    def read_bytes(self, path):
+        with open(self.full(path), "rb") as f:
+            return f.read()
+
+    def remember(self, path, data):
+        self.service[path] = data
+        self.versions[sha1(data)] = data
+
+    def event(self, op, path, data=None, **extra):
+        m = {"t": "file_event", "op": op, "path": path}
+        if data is not None:
+            m["sha1"] = sha1(data)
+        m.update(extra)
+        send(m)
 
     def write_atomic(self, path, text):
         data = text if isinstance(text, bytes) else text.encode("utf-8")
@@ -124,6 +156,8 @@ class Bridge:
             raise SystemExit(1)
         self.root = os.path.realpath(os.path.abspath(dir_))
         files = self.list_files()
+        for f in files:
+            self.remember(f, self.read_bytes(f))
         project = {"name": os.path.basename(self.root), "root": self.root,
                    "files": files}
         for cand in ("main.tex", "main.typ", "README.md"):
@@ -155,6 +189,7 @@ class Bridge:
         d.reset()
         try:
             self.write_atomic(path, d.text)
+            self.remember(path, d.text.encode("utf-8"))
         except (OSError, ValueError) as e:
             send_error("write_failed", str(e), path)
 
@@ -224,20 +259,7 @@ class Bridge:
         op, path = m.get("op"), m.get("path")
         try:
             if op in ("create", "change"):
-                data = self.upload_bytes(m)
-                full = self.full(path)
-                if os.path.isdir(full):
-                    raise ValueError("is a directory")
-                # The mirror is the service here.  Emacs has already written an
-                # uploaded file there; a path that is not there yet is written.
-                # An existing file is never rewritten: create of an existing
-                # path is a change.
-                if not os.path.exists(full):
-                    self.write_atomic(path, data)
-                d = self.docs.get(path)
-                if d is not None and not d.attached:
-                    self.docs.pop(path, None)
-                send({"t": "file_event", "op": op, "path": path})
+                self.file_put(op, path, self.upload_bytes(m), m.get("base"))
             elif op == "rename":
                 to = m.get("to")
                 src, dst = self.full(path), self.full(to)
@@ -247,15 +269,88 @@ class Bridge:
                 os.replace(src, dst)
                 if path in self.docs:
                     self.docs[to] = self.docs.pop(path)
+                if path in self.service:
+                    self.service[to] = self.service.pop(path)
                 send({"t": "file_event", "op": "rename", "path": path, "to": to})
             elif op == "delete":
-                os.unlink(self.full(path))
-                self.docs.pop(path, None)
-                send({"t": "file_event", "op": "delete", "path": path})
+                self.file_delete(path, m.get("base"))
+            elif op == "restore":
+                cur = self.service.get(path)
+                if cur is None:
+                    raise ValueError("the service has no %s" % path)
+                if not os.path.exists(self.full(path)):
+                    self.write_atomic(path, cur)
+                self.event("create", path, cur)
             else:
                 log("unknown file op", op)
         except (OSError, ValueError) as e:
             send_error("file_failed", str(e), path if isinstance(path, str) else None)
+
+    def file_put(self, op, path, data, base):
+        full = self.full(path)
+        if os.path.isdir(full):
+            raise ValueError("is a directory")
+        cur = self.service.get(path)
+        merged = None
+        d = self.docs.get(path)
+        attached = d is not None and d.attached
+        if (cur is not None and isinstance(base, str) and sha1(cur) != base
+                and not attached and cur != data):
+            # The service changed the file since the base.
+            bt = as_text(self.versions[base]) if base in self.versions else None
+            lt, rt = as_text(data), as_text(cur)
+            if bt is None or lt is None or rt is None:
+                if base in self.versions:
+                    send_error("conflict", "changed on the service since", path)
+                    self.gone.add(path)
+                    return
+            else:
+                text = ot.merge3(bt, lt, rt)
+                if text != lt:
+                    merged = text.encode("utf-8")
+                data = text.encode("utf-8")
+        # The mirror is the service here.  Emacs has already written an
+        # uploaded file there; a path that is not there yet is written.  An
+        # existing file is only rewritten with a merge.
+        if merged is not None:
+            self.write_atomic(path, merged)
+        elif not os.path.exists(full):
+            self.write_atomic(path, data)
+        self.remember(path, data)
+        if d is not None and not d.attached:
+            self.docs.pop(path, None)
+        self.event(op, path, data, **({"merged": True} if merged is not None else {}))
+
+    def file_delete(self, path, base):
+        cur = self.service.get(path)
+        if cur is not None and isinstance(base, str) and sha1(cur) != base:
+            if not os.path.exists(self.full(path)):
+                self.write_atomic(path, cur)
+            send_error("conflict", "changed on the service since", path)
+            self.event("create", path, cur)
+            return
+        try:
+            os.unlink(self.full(path))
+        except FileNotFoundError:
+            if cur is None:
+                raise
+        self.docs.pop(path, None)
+        self.service.pop(path, None)
+        send({"t": "file_event", "op": "delete", "path": path})
+
+    def check_gone(self):
+        """After a conflict Emacs sets its copy aside; write the service's back."""
+        for path in list(self.gone):
+            try:
+                if os.path.exists(self.full(path)):
+                    continue
+                self.gone.discard(path)
+                cur = self.service[path]
+                self.write_atomic(path, cur)
+                self.event("create", path, cur)
+            except (OSError, ValueError, KeyError) as e:
+                self.gone.discard(path)
+                log("restore after conflict failed:", repr(e))
 
     def upload_bytes(self, m):
         """The bytes of a create/change message: exactly one of text/b64."""
@@ -300,12 +395,51 @@ class Bridge:
             send({"t": "remote", "path": path, "seq": d.sent, "seen": d.seen,
                   "op": op})
         else:
-            self.write_atomic(path, text)
-            send({"t": "file_event", "op": "change", "path": path})
+            data = text.encode("utf-8")
+            self.write_atomic(path, data)
+            self.remember(path, data)
+            self.event("change", path, data)
+
+    def on_x_test_remote_file(self, m):
+        """A change (or, with op "delete", a deletion) of an unattached file on the
+        service: `text` or `b64` is the new content.  The mirror file is written
+        only if it still has what the service had; otherwise it holds local edits
+        and the event is `held`."""
+        path, op = m.get("path"), m.get("op", "change")
+        try:
+            full = self.full(path)
+            cur = self.service.get(path)
+            mine = self.read_bytes(path) if os.path.exists(full) else None
+            clean = mine is None or mine == cur
+            if op == "delete":
+                self.service.pop(path, None)
+                if clean:
+                    if mine is not None:
+                        os.unlink(full)
+                    self.event("delete", path)
+                else:
+                    self.event("delete", path, held=True)
+                return
+            data = self.upload_bytes(m)
+            self.remember(path, data)
+            kind = "change" if cur is not None else "create"
+            if clean:
+                self.write_atomic(path, data)
+                self.event(kind, path, data)
+            else:
+                self.event(kind, path, data, held=True)
+        except (OSError, ValueError) as e:
+            send_error("test_failed", str(e), path if isinstance(path, str) else None)
 
     def on_x_test_text(self, m):
         path = m.get("path")
         try:
+            d = self.docs.get(path)
+            if (d is None or not d.attached) and path in self.service:
+                text = as_text(self.service[path])
+                if text is not None:
+                    send({"t": "x-test-text", "path": path, "text": text})
+                    return
             send({"t": "x-test-text", "path": path, "text": self.get_doc(path).text})
         except (OSError, ValueError, UnicodeDecodeError) as e:
             send_error("test_failed", str(e), path if isinstance(path, str) else None)
@@ -352,6 +486,7 @@ def main():
             with LOCK:
                 try:
                     b.flush_acks()
+                    b.check_gone()
                 except Exception as e:
                     log("ack error:", repr(e))
 
