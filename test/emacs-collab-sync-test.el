@@ -200,5 +200,40 @@
       (should-not (memq tm timer-list))
       (should-not (memq #'emacs-collab--sync-after-save after-save-hook)))))
 
+
+;;; emacs-collab-sync-test.el ends here
+
+(ert-deftest emacs-collab-sync-test-replace-keeps-the-service-version ()
+  "A service replace over a local change: conflict copy, nothing uploaded."
+  (emacs-collab-sync-test--session (conn dir)
+    (let ((d1 "\211PNG\0\1") (d2 "\211PNG\0\2\2") (d3 "\211PNG\0\3\3\3"))
+      (emacs-collab-sync-test--write dir "r.png" d1 t)
+      (emacs-collab-test--wait
+       (lambda () (gethash "r.png" (emacs-collab-conn-sync-known conn))))
+      (emacs-collab-sync-test--idle 0.5)
+      (setq emacs-collab-sync-test--sent nil)
+      ;; a local change and, at once, the service replacing the file
+      (emacs-collab-sync-test--write dir "r.png" d3 t)
+      (emacs-collab--send conn (list :t "x-test-remote-file" :path "r.png" :op "replace"
+                                     :b64 (base64-encode-string (encode-coding-string d2 'binary) t)))
+      (emacs-collab-test--wait
+       (lambda () (file-exists-p (expand-file-name "r.conflict.png" dir))) 15)
+      (emacs-collab-test--wait
+       (lambda () (file-exists-p (expand-file-name "r.png" dir))) 15)
+      (emacs-collab-sync-test--idle 1.0)
+      (should (equal (with-temp-buffer
+                       (set-buffer-multibyte nil)
+                       (insert-file-contents-literally (expand-file-name "r.png" dir))
+                       (buffer-string))
+                     (encode-coding-string d2 'binary)))
+      (should (equal (with-temp-buffer
+                       (set-buffer-multibyte nil)
+                       (insert-file-contents-literally (expand-file-name "r.conflict.png" dir))
+                       (buffer-string))
+                     (encode-coding-string d3 'binary)))
+      ;; the conflict copy and the service's file were not uploaded as ours
+      (should-not (cl-find-if (lambda (m) (equal (plist-get m :op) "create"))
+                              (emacs-collab-sync-test--sent-for "r.png"))))))
+
 (provide 'emacs-collab-sync-test)
 ;;; emacs-collab-sync-test.el ends here

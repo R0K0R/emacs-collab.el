@@ -125,7 +125,7 @@ protocol error:
 
 | Message | Meaning |
 |---|---|
-| `hello {bridge, version:0, capabilities:[…]}` | Reply to `hello`. Capabilities: `"cursors"`, `"chat"`, `"files"` (tree edits), `"preview"`, `"binary"` (mirrors binary files), `"upload"` (accepts file bytes, section 6.1). |
+| `hello {bridge, service?, version:0, capabilities:[…]}` | Reply to `hello`. `service` is an optional human name of the service ("Overleaf"), used in prompts such as the deletion question; without it Emacs uses `bridge`. Capabilities: `"cursors"`, `"chat"`, `"files"` (tree edits), `"preview"`, `"binary"` (mirrors binary files), `"upload"` (accepts file bytes, section 6.1). |
 | `ready {project:{name, root, main?, files:[…]}, self:{id, name, color}}` | The project is open. `root` is an absolute local directory: the **mirror**, holding every file of the project (section 6). `files` lists the project-relative paths. |
 | `doc {path, text, seen}` | Reply to `attach`: the full current text. In v0 `seen` is always `0`. Both sides reset this document's state (`sent` = 0, `seen` = 0, `pending` empty): Emacs after replacing its buffer's text when it differs, the bridge when it sends `doc`. |
 | `remote {path, seq, seen, op}` | An edit from the service (section 4). |
@@ -220,6 +220,17 @@ can tell whether the service changed the file since:
   deleted a file Emacs changed), Emacs re-creates the file on the service with
   `create` without `base` and tells the user. The bridge must not report
   `held` for a file with a pending `file change` that it has not yet processed.
+- **Replace:** a service that replaces a file by removing and re-adding it
+  (Overleaf does, for every upload over an existing name) must not report it as
+  a `delete`: that would make Emacs send its own version over the service's.
+  The bridge waits a moment after a removal for the same path to come back
+  and then treats the pair as a change of the file (written, or `held:true`,
+  by the rules above). Only a removal that stays final is a `delete`.
+- **Attach right after create:** `attach` for a document the bridge has just
+  created or been told of may arrive before the bridge has loaded it; the
+  bridge answers it once the document is ready rather than with
+  `attach_failed`. If `attach_failed` does come, Emacs unlocks the buffer,
+  leaves collaboration mode for it and tries once more after a second.
 - **`restore`:** `{"t":"file","op":"restore","path":P}` asks for the service's
   current copy of P. The bridge writes it into the mirror (it was deleted
   locally and kept on the service) and sends `file_event {op:"create", path,
@@ -280,7 +291,9 @@ only when started with `--test`:
 - `x-test-text {path}` (Emacs → bridge), answered by `x-test-text {path, text}`:
   the bridge's current text of `path`.
 - `x-test-remote-file {path, text?, b64?, op?}` (Emacs → bridge): a change (or,
-  with `op:"delete"`, a deletion) of the **unattached** file `path` on the
+  with `op:"delete"`, a deletion; with `op:"replace"`, the service removing and
+  re-adding the file, as an upload over an existing name does) of the
+  **unattached** file `path` on the
   service; `text` or `b64` is the new content. The bridge keeps a history of
   contents by SHA-1, for merging. If the mirror file still has what the service
   had, the bridge writes it (or removes it) and sends `file_event` with `sha1`;

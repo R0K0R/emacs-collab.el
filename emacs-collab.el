@@ -82,7 +82,7 @@ enabled by hand.")
 
 (cl-defstruct (emacs-collab-conn (:constructor emacs-collab--make-conn)
                                  (:copier nil))
-  process stderr-buffer (partial "") root root-true self bridge capabilities
+  process stderr-buffer (partial "") root root-true self bridge service capabilities
   project preview (status "connecting") status-detail command params credentials
   (docs (make-hash-table :test 'equal))
   (peers (make-hash-table :test 'equal))
@@ -98,6 +98,7 @@ enabled by hand.")
   (sync-gone (make-hash-table :test 'equal))    ; deletion candidates, not asked about yet
   (sync-kept (make-hash-table :test 'equal))    ; deleted locally, kept on the service
   (sync-restoring (make-hash-table :test 'equal)) ; path -> time of a `restore' request
+  (attach-retried (make-hash-table :test 'equal)) ; paths whose failed attach was retried
   sync-ignore sync-ask-timer sync-asking
   sync-dirty sync-timer sync-debounce)
 
@@ -113,6 +114,10 @@ enabled by hand.")
   "Live connections, most recent first.")
 
 (defvar emacs-collab-mode)
+(defcustom emacs-collab-attach-retry-delay 1.0
+  "Seconds before a buffer whose attach failed is attached once more."
+  :type 'number :group 'emacs-collab)
+
 (defvar-local emacs-collab--conn nil "Connection of this buffer.")
 (defvar-local emacs-collab--path nil "Project-relative path of this buffer.")
 (defvar-local emacs-collab--applying nil
@@ -213,6 +218,13 @@ non-nil, as `open.credentials'.  Return the connection."
   (unless emacs-collab--connections
     (remove-hook 'find-file-hook #'emacs-collab--find-file-hook))
   (setf (emacs-collab-conn-status conn) "disconnected")
+  ;; the hidden buffers of a gone connection go with it
+  (when (buffer-live-p (emacs-collab-conn-stderr-buffer conn))
+    (when-let* ((sp (get-buffer-process (emacs-collab-conn-stderr-buffer conn))))
+      (delete-process sp))
+    (kill-buffer (emacs-collab-conn-stderr-buffer conn)))
+  (unless emacs-collab--connections
+    (when-let* ((b (get-buffer " *emacs-collab-log*"))) (kill-buffer b)))
   (force-mode-line-update t))
 
 (defun emacs-collab--sentinel (proc _event)
@@ -264,6 +276,8 @@ non-nil, as `open.credentials'.  Return the connection."
 (defun emacs-collab--dispatch (conn msg)
   (pcase (alist-get 't msg)
     ("hello" (setf (emacs-collab-conn-bridge conn) (alist-get 'bridge msg)
+                   (emacs-collab-conn-service conn)
+                   (or (emacs-collab-conn-service conn) (alist-get 'service msg))
                    (emacs-collab-conn-capabilities conn) (alist-get 'capabilities msg)))
     ("ready" (emacs-collab--handle-ready conn msg))
     ("doc" (emacs-collab--handle-doc conn msg))
@@ -314,6 +328,8 @@ non-nil, as `open.credentials'.  Return the connection."
             ((gethash path (emacs-collab-conn-sync-restoring conn))
              (emacs-collab--sync-restore-failed conn path))
             ((equal code "file_failed") (emacs-collab--sync-failed conn path))))
+    (when (and path (equal code "attach_failed"))
+      (emacs-collab--attach-failed conn path))
     (when (and path (member code '("desync" "resync")))
       (when-let* ((d (gethash path (emacs-collab-conn-docs conn))))
         (if (equal code "desync")
@@ -323,12 +339,40 @@ non-nil, as `open.credentials'.  Return the connection."
 
 ;;; Attaching buffers
 
+(defun emacs-collab--attach-failed (conn path)
+  "The bridge refused to attach PATH: never leave its buffer locked.
+Turn the mode off for the buffer (which unlocks it) and try once more after
+a moment, as the document may just not be known to the bridge yet."
+  (when-let* ((d (gethash path (emacs-collab-conn-docs conn)))
+              (buf (emacs-collab-doc-buffer d))
+              ((buffer-live-p buf)))
+    (with-current-buffer buf
+      (emacs-collab-mode -1))
+    (message "emacs-collab: %s is not (yet) a document of the project; editing it locally" path)
+    (let ((retried (emacs-collab-conn-attach-retried conn)))
+      (unless (gethash path retried)
+        (puthash path t retried)
+        (run-at-time emacs-collab-attach-retry-delay nil
+                     #'emacs-collab--attach-retry conn path buf)))))
+
+(defun emacs-collab--attach-retry (conn path buf)
+  (when (and (buffer-live-p buf) (memq conn emacs-collab--connections)
+             (emacs-collab-conn-ready conn))
+    (with-current-buffer buf
+      (when (and (not emacs-collab-mode) buffer-file-name
+                 (equal (emacs-collab--path-for conn buffer-file-name) path))
+        (setq emacs-collab--conn conn)
+        (emacs-collab-mode 1)))))
+
 (defun emacs-collab--path-for (conn file)
   "Project-relative path of FILE under CONN's root, or nil."
   (when (and file (emacs-collab-conn-root-true conn) (not (file-remote-p file)))
     (let ((true (file-truename file)))
-      (when (file-in-directory-p true (emacs-collab-conn-root-true conn))
-        (file-relative-name true (emacs-collab-conn-root-true conn))))))
+      ;; A plain prefix test: `file-in-directory-p' compares inodes and is wrong
+      ;; for a moment while the bridge replaces the file (atomic rename).
+      (let ((root (emacs-collab-conn-root-true conn)))
+        (when (and (string-prefix-p root true) (> (length true) (length root)))
+          (substring true (length root)))))))
 
 (defun emacs-collab--maybe-attach (conn)
   "Enable `emacs-collab-mode' in the current buffer if it is under CONN's root."
@@ -465,6 +509,7 @@ No edit can then be made that the `doc' reset would have to discard."
   (let* ((path (alist-get 'path msg))
          (d (gethash path (emacs-collab-conn-docs conn)))
          (buf (and d (emacs-collab-doc-buffer d))))
+    (remhash path (emacs-collab-conn-attach-retried conn))
     (when (and buf (buffer-live-p buf))
       (with-current-buffer buf
         (when (emacs-collab-doc-dirty d)
@@ -1257,7 +1302,7 @@ and it is not already being dealt with."
                                #'emacs-collab--sync-ask-gone conn))))
 
 (defun emacs-collab--sync-service-name (conn)
-  (or (emacs-collab-conn-bridge conn) "the service"))
+  (or (emacs-collab-conn-service conn) (emacs-collab-conn-bridge conn) "the service"))
 
 (defun emacs-collab--sync-read-answer (conn paths)
   "Ask whether to delete PATHS on the service; return ?y or ?n."

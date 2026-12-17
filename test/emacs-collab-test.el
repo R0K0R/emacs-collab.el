@@ -413,5 +413,41 @@ PRE-FORM runs before connecting (e.g. to visit files)."
   (dolist (seed '("s1" "s2" "s3" "s4" "s5" "s6"))
     (emacs-collab-test--stress seed 150)))
 
+(ert-deftest emacs-collab-test-attach-failed-unlocks-and-retries ()
+  (let ((emacs-collab-attach-retry-delay 0.2))
+    (emacs-collab-test--with-session (conn dir)
+      (let ((buf (emacs-collab-test--visit conn dir "a.txt")))
+        ;; the bridge refuses a fresh attach: simulate the answer to it
+        (with-current-buffer buf
+          (emacs-collab-mode -1)
+          (emacs-collab-mode 1)
+          (should emacs-collab--locked)
+          (emacs-collab--dispatch
+           conn '((t . "error") (code . "attach_failed") (path . "a.txt")
+                  (message . "not a text document of this project")))
+          (should-not emacs-collab--locked)
+          (should-not emacs-collab-mode)
+          (should-not buffer-read-only))
+        ;; once more after the delay, and this time it works
+        (emacs-collab-test--wait (lambda () (emacs-collab-test--synced-p buf)))
+        (should (buffer-local-value 'emacs-collab-mode buf))
+        (should-not (buffer-local-value 'buffer-read-only buf))))))
+
+(ert-deftest emacs-collab-test-service-name-and-hidden-buffers ()
+  (let (log-buf err-buf)
+    (emacs-collab-test--with-session (conn dir)
+      (emacs-collab-test--wait (lambda () (emacs-collab-conn-service conn)))
+      (should (equal (emacs-collab--sync-service-name conn) "Loopback"))
+      (setq err-buf (emacs-collab-conn-stderr-buffer conn)
+            log-buf (get-buffer-create " *emacs-collab-log*"))
+      (should (buffer-live-p err-buf))
+      (emacs-collab-disconnect conn)
+      (should-not (buffer-live-p err-buf))
+      (should-not (buffer-live-p log-buf)))))
+
+(defun emacs-collab-test--idle (secs)
+  (let ((end (+ (float-time) secs)))
+    (while (< (float-time) end) (accept-process-output nil 0.05))))
+
 (provide 'emacs-collab-test)
 ;;; emacs-collab-test.el ends here

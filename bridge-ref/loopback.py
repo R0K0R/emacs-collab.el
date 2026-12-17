@@ -145,7 +145,7 @@ class Bridge:
 
     # ---- handlers ---------------------------------------------------------
     def on_hello(self, m):
-        send({"t": "hello", "bridge": "loopback", "version": 0,
+        send({"t": "hello", "bridge": "loopback", "service": "Loopback", "version": 0,
               "capabilities": CAPABILITIES})
 
     def on_open(self, m):
@@ -401,7 +401,8 @@ class Bridge:
             self.event("change", path, data)
 
     def on_x_test_remote_file(self, m):
-        """A change (or, with op "delete", a deletion) of an unattached file on the
+        """A change (or, with op "delete", a deletion; with op "replace", the
+        service removing and re-adding the file) of an unattached file on the
         service: `text` or `b64` is the new content.  The mirror file is written
         only if it still has what the service had; otherwise it holds local edits
         and the event is `held`."""

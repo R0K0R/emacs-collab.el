@@ -698,6 +698,38 @@ def binary_conflict(c, ctx):
 
 
 @scenario
+def replace_is_not_a_delete(c, ctx):
+    """A file the service replaces (removes and re-adds) while Emacs changed it
+    locally: no delete event; a held change, then a conflict for the binary."""
+    c.start()
+    if needs_test_remote_file(c, ctx):
+        return
+    if "upload" not in c.caps:
+        print("      (bridge lacks 'upload' capability; skipped)")
+        return
+    d1, d2, d3 = b"\x89PNG\x00\x01", b"\x89PNG\x00\x02\x02", b"\x89PNG\x00\x03\x03\x03"
+    write_mirror(c, "up/r.png", d1)
+    c.send({"t": "file", "op": "create", "path": "up/r.png", "b64": base64.b64encode(d1).decode()})
+    wait_upload_event(c, "up/r.png", ("create",))
+    write_mirror(c, "up/r.png", d3)                       # an unsent local change
+    c.send({"t": "x-test-remote-file", "path": "up/r.png", "op": "replace",
+            "b64": base64.b64encode(d2).decode()})
+    m = c.wait(lambda m: m.get("t") == "file_event" and m.get("path") == "up/r.png",
+               "event for the replaced file", 15)
+    check(m.get("op") == "change" and m.get("held") is True,
+          "a replace over local changes must be a held change, not %r" % (m,))
+    check(read_mirror(c, "up/r.png") == d3, "a held replace must not touch the mirror file")
+    c.send({"t": "file", "op": "change", "path": "up/r.png",
+            "b64": base64.b64encode(d3).decode(), "base": sha1(d1)})
+    e = c.wait_t("error", path="up/r.png")
+    check(e.get("code") == "conflict", "expected error conflict, got %r" % (e,))
+    os.rename(os.path.join(c.root, "up", "r.png"), os.path.join(c.root, "up", "r.conflict.png"))
+    m = wait_upload_event(c, "up/r.png", ("create",))
+    check(m.get("sha1") == sha1(d2) and read_mirror(c, "up/r.png") == d2,
+          "the service's version was not written back")
+
+
+@scenario
 def restore(c, ctx):
     c.start()
     if "files" not in c.caps:
