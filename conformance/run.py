@@ -9,6 +9,7 @@ Plays the Emacs side of PROTOCOL.md against any bridge started with --test.
 "{dir}" in --params is replaced by a fresh temporary copy of conformance/fixture.
 """
 import argparse
+import base64
 import json
 import os
 import queue
@@ -426,6 +427,115 @@ def file_events(c, ctx):
     c.send({"t": "file", "op": "delete", "path": "new/y.txt"})
     c.wait_t("file_event", op="delete", path="new/y.txt")
     check(not os.path.exists(os.path.join(c.root, "new", "y.txt")), "deleted file still exists")
+
+
+def write_mirror(c, rel, data):
+    """Do what Emacs does before it uploads: write the file in the mirror."""
+    full = os.path.join(c.root, *rel.split("/"))
+    os.makedirs(os.path.dirname(full), exist_ok=True)
+    with open(full, "wb") as f:
+        f.write(data)
+
+
+def read_mirror(c, rel):
+    with open(os.path.join(c.root, *rel.split("/")), "rb") as f:
+        return f.read()
+
+
+def wait_upload_event(c, path, ops=("create", "change")):
+    return c.wait(lambda m: m.get("t") == "file_event" and m.get("path") == path
+                  and m.get("op") in ops, "file_event for " + path)
+
+
+@scenario
+def upload_create_text(c, ctx):
+    c.start()
+    if "files" not in c.caps:
+        print("      (bridge lacks 'files' capability; skipped)")
+        return
+    text = "new file \u00e9 \U0001F600\n"
+    write_mirror(c, "up/t.txt", text.encode("utf-8"))
+    c.send({"t": "file", "op": "create", "path": "up/t.txt", "text": text})
+    wait_upload_event(c, "up/t.txt", ("create",))
+    check(read_mirror(c, "up/t.txt") == text.encode("utf-8"), "bridge changed the mirror file")
+    check(c.bridge_text("up/t.txt") == text, "service text differs after create")
+
+
+@scenario
+def upload_create_b64(c, ctx):
+    c.start()
+    if "upload" not in c.caps:
+        print("      (bridge lacks 'upload' capability; skipped)")
+        return
+    data = bytes(range(256)) * 3 + b"\x00\xff"
+    write_mirror(c, "up/img.bin", data)
+    c.send({"t": "file", "op": "create", "path": "up/img.bin",
+            "b64": base64.b64encode(data).decode("ascii")})
+    wait_upload_event(c, "up/img.bin", ("create",))
+    check(read_mirror(c, "up/img.bin") == data, "bridge changed the mirror file")
+    # a bad base64 is refused, not stored
+    c.send({"t": "file", "op": "create", "path": "up/bad.bin", "b64": "***"})
+    m = c.wait_t("error")
+    check(m.get("code") == "file_failed" and m.get("path") == "up/bad.bin",
+          "bad b64 should give file_failed with the path, got %r" % (m,))
+    # exactly one of text and b64
+    c.send({"t": "file", "op": "create", "path": "up/both.bin", "b64": "AA==", "text": "x"})
+    m = c.wait_t("error")
+    check(m.get("code") == "file_failed", "text and b64 together should give file_failed")
+
+
+@scenario
+def upload_change_text(c, ctx):
+    c.start()
+    if "files" not in c.caps:
+        print("      (bridge lacks 'files' capability; skipped)")
+        return
+    rel = "a.txt"
+    text = "changed from the mirror \u00e9\n"
+    write_mirror(c, rel, text.encode("utf-8"))
+    c.send({"t": "file", "op": "change", "path": rel, "text": text})
+    wait_upload_event(c, rel, ("change",))
+    check(c.bridge_text(rel) == text, "service text differs after change")
+    check(read_mirror(c, rel) == text.encode("utf-8"), "bridge changed the mirror file")
+    # an attach afterwards starts from the new text
+    d, m = c.attach(rel)
+    check(m["text"] == text, "attach after change shows old text")
+
+
+@scenario
+def upload_change_b64(c, ctx):
+    c.start()
+    if "upload" not in c.caps:
+        print("      (bridge lacks 'upload' capability; skipped)")
+        return
+    data1, data2 = b"\x89PNG\r\n\x1a\n\x00\x01", b"\x89PNG\r\n\x1a\n\x00\x02\x03"
+    write_mirror(c, "up/p.png", data1)
+    c.send({"t": "file", "op": "create", "path": "up/p.png",
+            "b64": base64.b64encode(data1).decode("ascii")})
+    wait_upload_event(c, "up/p.png", ("create",))
+    write_mirror(c, "up/p.png", data2)
+    c.send({"t": "file", "op": "change", "path": "up/p.png",
+            "b64": base64.b64encode(data2).decode("ascii")})
+    wait_upload_event(c, "up/p.png", ("change",))
+    check(read_mirror(c, "up/p.png") == data2, "bridge changed the mirror file")
+
+
+@scenario
+def upload_create_existing(c, ctx):
+    c.start()
+    if "files" not in c.caps:
+        print("      (bridge lacks 'files' capability; skipped)")
+        return
+    write_mirror(c, "up/e.txt", b"one\n")
+    c.send({"t": "file", "op": "create", "path": "up/e.txt", "text": "one\n"})
+    wait_upload_event(c, "up/e.txt", ("create",))
+    # create of a path the service has is a change, not an error
+    write_mirror(c, "up/e.txt", b"two\n")
+    c.send({"t": "file", "op": "create", "path": "up/e.txt", "text": "two\n"})
+    wait_upload_event(c, "up/e.txt")
+    check(c.bridge_text("up/e.txt") == "two\n", "create of an existing path did not update it")
+    check(not any(x.get("t") == "error" for x in c.other),
+          "create of an existing path gave an error: %r" % c.other)
 
 
 @scenario

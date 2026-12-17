@@ -117,7 +117,7 @@ protocol error:
 | `edit {path, seq, seen, op}` | A local edit (section 4). |
 | `ack {path, seen}` | Acknowledges the bridge's edits up to `seen` (section 4). |
 | `cursor {path, pos, mark?}` | Emacs's point (and mark, if the region is active), sent debounced. |
-| `file {op:"create"\|"rename"\|"delete", path, to?, text?}` | Change the file tree. |
+| `file {op:"create"\|"rename"\|"delete"\|"change", path, to?, text?, b64?}` | Change the file tree, or upload file content (section 6.1). |
 | `chat {text}` | A chat message, when the bridge has the `chat` capability. |
 | `close {}` | Leave the project; the bridge should then exit. |
 
@@ -125,7 +125,7 @@ protocol error:
 
 | Message | Meaning |
 |---|---|
-| `hello {bridge, version:0, capabilities:[…]}` | Reply to `hello`. Capabilities: `"cursors"`, `"chat"`, `"files"` (tree edits), `"preview"`, `"binary"` (mirrors binary files). |
+| `hello {bridge, version:0, capabilities:[…]}` | Reply to `hello`. Capabilities: `"cursors"`, `"chat"`, `"files"` (tree edits), `"preview"`, `"binary"` (mirrors binary files), `"upload"` (accepts file bytes, section 6.1). |
 | `ready {project:{name, root, main?, files:[…]}, self:{id, name, color}}` | The project is open. `root` is an absolute local directory: the **mirror**, holding every file of the project (section 6). `files` lists the project-relative paths. |
 | `doc {path, text, seen}` | Reply to `attach`: the full current text. In v0 `seen` is always `0`. Both sides reset this document's state (`sent` = 0, `seen` = 0, `pending` empty): Emacs after replacing its buffer's text when it differs, the bridge when it sends `doc`. |
 | `remote {path, seq, seen, op}` | An edit from the service (section 4). |
@@ -149,6 +149,36 @@ protocol error:
   write it while it is attached; Emacs saves the buffer as usual.
 - Binary files, such as images, are written by the bridge only if it has the
   `binary` capability.
+
+### 6.1 Uploading files
+
+Files that appear or change in the mirror outside an attached buffer (a pasted
+image, a file saved from a new buffer, a script's output) are sent to the
+service by Emacs. This needs the `files` capability; bytes that are not text
+also need `upload`.
+
+- `{"t":"file","op":"create","path":P,"text":S}` creates P (or, if the service
+  already has P, changes it) from the text S.
+- `{"t":"file","op":"create","path":P,"b64":B}` does the same for bytes: B is
+  the standard base64 (RFC 4648, with padding) of the file's content. Needs
+  `upload`.
+- `{"t":"file","op":"change","path":P,"text":S}` or `...,"b64":B}` is the new
+  content of a file that is **not attached** and changed on disk in the mirror.
+  The bridge pushes it to the service: text as an edit (a diff), binary as a
+  re-upload. `create` of an existing path means the same as `change`.
+- Each message has exactly one of `text` and `b64` (a plain `create` with
+  neither makes an empty file). Emacs sends `text` only for valid UTF-8 without
+  NUL bytes and of at most 1 MiB, with `\n` line endings; everything else as `b64`.
+- The bridge answers `file_event {op:"create"|"change", path}` once the service
+  has the file, or `error {code:"file_failed", path}` (also for malformed
+  `b64`, or both/neither of the fields where one is required).
+- Emacs has already written the file in the mirror, and the bridge does **not**
+  rewrite it for these messages. Files that change on the service are still
+  written by the bridge for unattached paths, with `file_event {op:"change"}`.
+- The sync never deletes: a deletion in the mirror is not sent. Emacs asks for
+  `file delete` and `file rename` only from explicit commands, and expects the
+  bridge to move or remove the mirror file itself, as for any other `file`
+  message, before it sends `file_event`.
 
 ## 7. Errors and reconnection
 

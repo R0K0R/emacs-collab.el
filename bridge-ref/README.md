@@ -3,7 +3,7 @@
 Reference code for the emacs-collab protocol (`../PROTOCOL.md`). Python 3, standard library only.
 
 - `ot.py`: ot.js-style text operations over code points (`apply`, `compose`, `transform`, `normalize`, `from_change`, ...).
-- `loopback.py`: a complete bridge whose "service" is a local directory. `open {params:{dir}}` makes that directory the mirror. It is single-user: edits only sync between Emacs and the bridge's in-memory text. Unattached files are written to disk atomically, attached files only on `detach`. It advertises `cursors`, `chat` and `files`, and with `--test` accepts the `x-test-*` messages.
+- `loopback.py`: a complete bridge whose "service" is a local directory. `open {params:{dir}}` makes that directory the mirror. It is single-user: edits only sync between Emacs and the bridge's in-memory text. Unattached files are written to disk atomically, attached files only on `detach`. It advertises `cursors`, `chat`, `files` and `upload`. For `file` create/change the directory is the service: an uploaded file is already in it (Emacs wrote it), so the bridge only answers `file_event`, and writes the bytes only when the path does not exist yet. With `--test` it accepts the `x-test-*` messages.
 - `test_ot.py`: unit and randomized property tests for `ot.py`.
 
 ## Run

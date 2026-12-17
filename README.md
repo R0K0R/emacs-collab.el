@@ -32,3 +32,9 @@ and pass the result to the bridge as `mirror_dir`.
   a non-empty directory without a marker only draws a warning.
 
 `emacs-collab-mirror-root` defaults to nil.
+
+## Mirror sync
+
+Files that appear or change in the mirror outside an attached buffer (a pasted image, a new file saved from a buffer, a script's output) are uploaded to the service, if the bridge has the `files` capability (`upload` as well for non-text files; see `PROTOCOL.md` section 6.1). `emacs-collab-sync` turns it off, `emacs-collab-sync-interval` sets the scan period (default 3 s), and a save under the mirror triggers a scan at once. A workspace excludes paths (build output) by setting `emacs-collab-sync-ignore-regexp` while its session is open; dotfiles, `.git` and Emacs lock/backup/auto-save files are always skipped. A file saved from a new buffer is created on the service first and the buffer is attached when the service has it.
+
+Deletions are never propagated. `emacs-collab-rename-file` and `emacs-collab-delete-file` rename or delete a file here and on the service. `emacs-collab-sync-file` (for other packages) uploads one file right away.

@@ -4,6 +4,8 @@
 Implements PROTOCOL.md (version 0) over stdin/stdout.  With --test it also
 accepts the x-test-* messages of section 8.  Logs go to stderr only.
 """
+import base64
+import binascii
 import json
 import os
 import re
@@ -15,7 +17,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ot  # noqa: E402
 
-CAPABILITIES = ["cursors", "chat", "files"]
+CAPABILITIES = ["cursors", "chat", "files", "upload"]
 SELF = {"id": "loopback-self", "name": "loopback", "color": "#3366cc"}
 TEST = False
 ACK_DELAY = 0.3       # seconds of quiet after an Emacs edit before acking it
@@ -74,12 +76,13 @@ class Bridge:
         return data.decode("utf-8").replace("\r\n", "\n")
 
     def write_atomic(self, path, text):
+        data = text if isinstance(text, bytes) else text.encode("utf-8")
         full = self.full(path)
         os.makedirs(os.path.dirname(full), exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=os.path.dirname(full), prefix=".loopback-")
         try:
             with os.fdopen(fd, "wb") as f:
-                f.write(text.encode("utf-8"))
+                f.write(data)
             if os.path.exists(full):
                 os.chmod(tmp, os.stat(full).st_mode & 0o7777)
             os.replace(tmp, full)
@@ -220,13 +223,21 @@ class Bridge:
     def on_file(self, m):
         op, path = m.get("op"), m.get("path")
         try:
-            if op == "create":
-                if os.path.exists(self.full(path)):
-                    raise ValueError("already exists")
-                text = m.get("text") or ""
-                self.write_atomic(path, text)
-                self.docs.pop(path, None)
-                send({"t": "file_event", "op": "create", "path": path})
+            if op in ("create", "change"):
+                data = self.upload_bytes(m)
+                full = self.full(path)
+                if os.path.isdir(full):
+                    raise ValueError("is a directory")
+                # The mirror is the service here.  Emacs has already written an
+                # uploaded file there; a path that is not there yet is written.
+                # An existing file is never rewritten: create of an existing
+                # path is a change.
+                if not os.path.exists(full):
+                    self.write_atomic(path, data)
+                d = self.docs.get(path)
+                if d is not None and not d.attached:
+                    self.docs.pop(path, None)
+                send({"t": "file_event", "op": op, "path": path})
             elif op == "rename":
                 to = m.get("to")
                 src, dst = self.full(path), self.full(to)
@@ -245,6 +256,24 @@ class Bridge:
                 log("unknown file op", op)
         except (OSError, ValueError) as e:
             send_error("file_failed", str(e), path if isinstance(path, str) else None)
+
+    def upload_bytes(self, m):
+        """The bytes of a create/change message: exactly one of text/b64."""
+        has_text, has_b64 = "text" in m, "b64" in m
+        if has_text == has_b64:
+            if not has_text:
+                return b""      # a plain create of an empty file
+            raise ValueError("give exactly one of text and b64")
+        if has_text:
+            if not isinstance(m["text"], str):
+                raise ValueError("text must be a string")
+            return m["text"].encode("utf-8")
+        if not isinstance(m["b64"], str):
+            raise ValueError("b64 must be a string")
+        try:
+            return base64.b64decode(m["b64"], validate=True)
+        except (binascii.Error, ValueError):
+            raise ValueError("b64 is not valid base64")
 
     def on_chat(self, m):
         send({"t": "chat", "from": SELF["name"], "text": m.get("text", ""),
