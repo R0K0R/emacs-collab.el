@@ -219,6 +219,38 @@
       (emacs-collab-layout-quit dir)
       (should-not (buffer-live-p ph)))))
 
+;; M-J/M-K: the pdf pane turns its page, whatever window is selected.
+(ert-deftest emacs-collab-layout-test-scroll-pdf ()
+  (emacs-collab-layout-test--with-project (dir)
+    (emacs-collab-layout-build :root dir :main-file "main.tex"
+                               :pdf (expand-file-name "missing.pdf" dir))
+    (let* ((pw (emacs-collab-layout-window 'pdf)) seen)
+      (should pw)
+      (with-current-buffer (window-buffer pw) (doc-view-mode-p 'pdf)) ; loads doc-view
+      (cl-letf (((symbol-function 'derived-mode-p)
+                 (lambda (&rest modes) (and (eq (selected-window) pw) (memq 'doc-view-mode modes))))
+                ((symbol-function 'doc-view-next-page)
+                 (lambda (&rest _) (push (selected-window) seen))))
+        (emacs-collab-layout-pdf-next-page))
+      (should (equal seen (list pw))))))
+
+;; SyncTeX reverse search from the PDF lands in the editor pane.
+(ert-deftest emacs-collab-layout-test-reverse-search-to-editor ()
+  (emacs-collab-layout-test--with-project (dir)
+    (let ((pdf (expand-file-name "out.pdf" dir)))
+      (with-temp-file pdf (insert "%PDF-1.4\n"))
+      (emacs-collab-layout-build :root dir :main-file "main.tex" :terminal t :pdf pdf)
+      (let* ((pw (emacs-collab-layout-window 'pdf))
+             (ed (emacs-collab-layout-window 'editor))
+             (src (find-file-noselect (expand-file-name "other.tex" dir))))
+        (should (and pw ed))
+        (with-selected-window pw
+          (should (equal pdf-sync-backward-display-action
+                         '(emacs-collab-layout--display-in-editor)))
+          (pop-to-buffer src pdf-sync-backward-display-action))
+        (should (eq (window-buffer ed) src))
+        (should (eq (selected-window) ed))))))
+
 (ert-deftest emacs-collab-layout-test-quit-offers-save ()
   (emacs-collab-layout-test--with-project (dir)
     (emacs-collab-layout-build :root dir :main-file "main.tex")

@@ -341,6 +341,78 @@ No-op when lsp-mode is not available."
       (find-file-noselect file)
     (error nil)))
 
+;;; Turning the PDF pane's pages
+
+(declare-function pdf-view-next-page-command "pdf-view" (&optional n))
+(declare-function pdf-view-previous-page-command "pdf-view" (&optional n))
+(declare-function doc-view-next-page "doc-view" (&optional arg))
+(declare-function doc-view-previous-page "doc-view" (&optional arg))
+(declare-function nov-scroll-up "nov" (arg))
+(declare-function nov-scroll-down "nov" (arg))
+(declare-function nov-next-document "nov" ())
+(declare-function nov-previous-document "nov" ())
+(declare-function image-forward-hscroll "image-mode" (&optional n))
+(declare-function image-backward-hscroll "image-mode" (&optional n))
+(defvar pdf-sync-backward-display-action)
+
+(defun emacs-collab-layout--display-in-editor (buffer _alist)
+  "`display-buffer' action: show BUFFER in its layout's editor window.
+The layout is the one of the current buffer -- the PDF a SyncTeX
+reverse search starts from -- else the current project.  Returns the
+window, or nil to let `display-buffer' go on."
+  (when-let* ((p (or (and emacs-collab-layout--buffer-root
+                          (emacs-collab-layout-project emacs-collab-layout--buffer-root))
+                     (emacs-collab-layout--current-project)))
+              (win (emacs-collab-layout-window 'editor (emacs-collab-layout-project-root p)))
+              ((window-live-p win)))
+    (set-window-buffer win buffer)
+    win))
+
+(defun emacs-collab-layout-scroll-pdf (direction)
+  "Turn or pan the PDF in the current layout's pdf pane, in DIRECTION.
+`up' and `down' turn the page, `left' and `right' pan it -- as
+Noteworthy's M-H/J/K/L do.  Works on pdf-tools, doc-view (terminal
+frames) and nov (EPUB) buffers."
+  (let* ((p (emacs-collab-layout--current-project))
+         (win (and p (emacs-collab-layout-window
+                      'pdf (emacs-collab-layout-project-root p)))))
+    (if (not (window-live-p win))
+        (message "This workspace shows no PDF")
+      (with-selected-window win
+        (cond
+         ((derived-mode-p 'pdf-view-mode)
+          (pcase direction
+            ('up (pdf-view-previous-page-command 1))
+            ('down (pdf-view-next-page-command 1))
+            ('left (image-backward-hscroll 20))
+            ('right (image-forward-hscroll 20))))
+         ((derived-mode-p 'nov-mode)
+          (pcase direction
+            ('up (nov-scroll-down nil))
+            ('down (nov-scroll-up nil))
+            ('left (nov-previous-document))
+            ('right (nov-next-document))))
+         ((derived-mode-p 'doc-view-mode)
+          (pcase direction
+            ('up (doc-view-previous-page 1))
+            ('down (doc-view-next-page 1))
+            ('left (image-backward-hscroll 20))
+            ('right (image-forward-hscroll 20))))
+         (t (message "The pdf pane shows no PDF yet")))))))
+
+(defun emacs-collab-layout-pdf-next-page ()
+  "Next page of the workspace's PDF."
+  (interactive) (emacs-collab-layout-scroll-pdf 'down))
+(defun emacs-collab-layout-pdf-previous-page ()
+  "Previous page of the workspace's PDF."
+  (interactive) (emacs-collab-layout-scroll-pdf 'up))
+(defun emacs-collab-layout-pdf-pan-left ()
+  "Pan the workspace's PDF left."
+  (interactive) (emacs-collab-layout-scroll-pdf 'left))
+(defun emacs-collab-layout-pdf-pan-right ()
+  "Pan the workspace's PDF right."
+  (interactive) (emacs-collab-layout-scroll-pdf 'right))
+
 (defun emacs-collab-layout-show-pdf (&optional file root)
   "Show FILE in ROOT's pdf pane, remembering it as the layout's PDF.
 FILE defaults to the one given to the layout.  Does nothing if the file
@@ -356,7 +428,12 @@ does not exist yet or there is no pdf pane."
         (set-window-buffer win buf)
         (setf (emacs-collab-layout-project-pdf p) buf)
         (with-current-buffer buf
-          (setq emacs-collab-layout--buffer-root (emacs-collab-layout-project-root p)))
+          (setq emacs-collab-layout--buffer-root (emacs-collab-layout-project-root p))
+          ;; A SyncTeX reverse search (clicking in the PDF) opens the source
+          ;; in the editor pane, not whichever window `pop-to-buffer' picks
+          ;; (the terminal below, usually).
+          (setq-local pdf-sync-backward-display-action
+                      '(emacs-collab-layout--display-in-editor)))
         (when (and (display-graphic-p) (bound-and-true-p pdf-view-mode))
           (run-with-timer 0.1 nil
                           (lambda (w)
